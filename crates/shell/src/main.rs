@@ -46,11 +46,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    smooth_core::i18n::set_lang(match util::system_lang() {
-        "pt" => smooth_core::i18n::ActiveLang::Pt,
-        "pl" => smooth_core::i18n::ActiveLang::Pl,
-        _ => smooth_core::i18n::ActiveLang::En,
-    });
+    smooth_core::i18n::set_language(util::system_look().language);
     match first {
         "" | "--try" => run(first == "--try"),
         "--render" => {
@@ -61,7 +57,6 @@ fn main() {
         }
         "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
-        taskbar::PLACE => taskbar::place(&args[1..]),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
         "--restore" => taskbar::restore(),
         "--quit" => {

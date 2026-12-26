@@ -68,6 +68,7 @@ pub fn install() -> Done {
 pub fn refresh() {}
 
 pub fn uninstall() -> Done {
+    let _ = claude_undo();
     smooth_platform::taskbar::restore();
     smooth_platform::taskbar::remove_hide_panel_extension();
     for p in [autostart_path(), app_path(), bin_path()].into_iter().flatten() {
@@ -102,6 +103,28 @@ pub fn claude_setup() -> std::result::Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     smooth_core::store::write_atomic(&path, serde_json::to_string_pretty(&obj).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Remove Smooth's statusLine hook from Claude Code and drop the local snapshot file.
+pub fn claude_undo() -> Done {
+    let _ = std::fs::remove_file(smooth_platform::util::data_dir().join("claude.json"));
+    let Some(home) = smooth_platform::util::home_dir() else { return Ok(()) };
+    let path = home.join(".claude/settings.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
+    let Ok(mut obj) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(()) };
+    let ours = obj
+        .get("statusLine")
+        .and_then(|s| s.get("command"))
+        .and_then(|c| c.as_str())
+        .is_some_and(|c| c.contains("--claude-statusline"));
+    if ours {
+        if let Some(map) = obj.as_object_mut() {
+            map.remove("statusLine");
+        }
+        let body = serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?;
+        smooth_core::store::write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn claude_line() {

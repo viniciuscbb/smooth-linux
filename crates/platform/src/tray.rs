@@ -185,7 +185,7 @@ pub fn start(post: Post<Event>) {
 
 pub fn stop() {}
 
-pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
+pub fn click(i: &Icon, c: Click, x: i32, y: i32, _place: smooth_core::Rect) {
     let Ok(conn) = Connection::session() else { return };
     let Ok(p) = Proxy::new(&conn, i.service.as_str(), i.path.as_str(), "org.kde.StatusNotifierItem") else { return };
     match c {

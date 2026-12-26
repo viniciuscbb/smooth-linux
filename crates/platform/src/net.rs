@@ -27,6 +27,7 @@ pub struct Net {
     pub wireless: bool,
     pub bars: u8,
     pub wifi: Option<bool>,
+    pub scanning: bool,
     pub bluetooth: Option<bool>,
     pub networks: Vec<Wifi>,
     pub blocked: bool,
@@ -37,6 +38,7 @@ pub struct Net {
 pub enum Cmd {
     Refresh,
     Scan,
+    Devices,
     WifiPower(bool),
     BluetoothPower(bool),
     Connect(String, Option<String>),
@@ -80,13 +82,19 @@ fn wifi_status(net: &mut Net) {
     }
 }
 
-fn scan_wifi() -> Vec<Wifi> {
+fn scan_wifi(rescan: bool) -> Vec<Wifi> {
     let known: Vec<String> = run_out("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"])
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.strip_suffix(":802-11-wireless").map(str::to_string))
         .collect();
-    let Some(out) = run_out("nmcli", &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"]) else {
+    let out = if rescan {
+        run_out("nmcli", &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"])
+            .or_else(|| run_out("nmcli", &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"]))
+    } else {
+        run_out("nmcli", &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
+    };
+    let Some(out) = out else {
         return vec![];
     };
     let mut list: Vec<Wifi> = vec![];
@@ -156,6 +164,8 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
+            let devices = matches!(cmd, Cmd::Devices);
+            let bt_change = matches!(cmd, Cmd::BluetoothPower(_));
             match cmd {
                 Cmd::WifiPower(on) => {
                     let _ = Command::new("nmcli").args(["radio", "wifi", if on { "on" } else { "off" }]).status();
@@ -180,14 +190,25 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                         let _ = Command::new("nmcli").args(["dev", "disconnect", &dev]).status();
                     }
                 }
-                Cmd::Check(_, _) | Cmd::Refresh | Cmd::Scan => {}
+                Cmd::Check(_, _) | Cmd::Refresh | Cmd::Scan | Cmd::Devices => {}
+            }
+            if scan {
+                net.scanning = true;
+                last = Some(net.clone());
+                post(net.clone());
             }
             wifi_status(&mut net);
-            let (bt, devs) = bt_status();
-            net.bluetooth = bt;
             if scan {
-                net.networks = scan_wifi();
+                net.networks = scan_wifi(true);
+                net.scanning = false;
+            }
+            if devices || bt_change {
+                let (bt, devs) = bt_status();
+                net.bluetooth = bt;
                 net.devices = devs;
+            } else if net.bluetooth.is_none() {
+                let (bt, _) = bt_status();
+                net.bluetooth = bt;
             }
             if net.wireless {
                 if let Some(cur) = net.networks.iter().find(|w| w.connected) {

@@ -13,7 +13,7 @@ fn main() {
     }
     if what == "all" || what == "stats" {
         let mut s = smooth_platform::stats::Sampler::default();
-        let st = s.sample();
+        let st = s.sample(true, true);
         println!("stats: cpu={:.1}% mem={:.1}/{:.1} GB disks={}", st.cpu * 100.0, st.mem_used as f64 / 1e9, st.mem_total as f64 / 1e9, st.disks.len());
         for d in &st.disks {
             println!("  disk '{}' ({}): {:.1}/{:.1} GB free", d.letter, d.label, d.free as f64 / 1e9, d.total as f64 / 1e9);

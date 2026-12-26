@@ -199,6 +199,11 @@ impl Glass {
         let a = self.anim.borrow();
         a.x.settled(now) && a.y.settled(now) && a.w.settled(now) && a.h.settled(now) && a.r.settled(now)
     }
+    /// How long until the shape is within one pixel of its target.
+    pub fn left(&self, now: Instant) -> Duration {
+        let a = self.anim.borrow();
+        [&a.x, &a.y, &a.w, &a.h, &a.r].into_iter().map(|v| v.left(now, 1.0)).max().unwrap_or(Duration::ZERO)
+    }
     pub fn visible(&self) -> bool {
         self.visible.get()
     }

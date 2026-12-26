@@ -95,18 +95,91 @@ pub(crate) fn gsettings_get(schema: &str, key: &str) -> Option<String> {
 }
 
 pub fn system_lang() -> &'static str {
-    let lang = std::env::var("LC_ALL")
+    let raw = std::env::var("LC_ALL")
         .or_else(|_| std::env::var("LC_MESSAGES"))
         .or_else(|_| std::env::var("LANG"))
-        .unwrap_or_default()
-        .to_lowercase();
-    if lang.starts_with("pt") {
-        "pt"
-    } else if lang.starts_with("pl") {
-        "pl"
-    } else {
-        "en"
+        .unwrap_or_default();
+    let tag = raw.split(['.', '@']).next().unwrap_or("");
+    smooth_core::i18n::detect(tag)
+}
+
+/// Whether the system's numeric locale uses a comma as the decimal mark.
+pub fn decimal_comma() -> bool {
+    let raw = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_NUMERIC"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default();
+    let tag = raw.split(['.', '@']).next().unwrap_or("").to_ascii_lowercase();
+    let lang = tag.split(['_', '-']).next().unwrap_or("");
+    matches!(
+        lang,
+        "pt" | "pl" | "de" | "es" | "fr" | "it" | "cs" | "hu" | "ru" | "tr" | "vi"
+            | "nl" | "sv" | "nb" | "nn" | "no" | "da" | "fi" | "ro" | "uk" | "bg"
+            | "hr" | "sr" | "sk" | "sl" | "el" | "id" | "ca" | "eu" | "gl"
+    )
+}
+
+fn map_xkb_source(kind: &str, id: &str) -> Option<&'static str> {
+    let base = id.split('+').next().unwrap_or(id).to_ascii_lowercase();
+    if kind == "ibus" {
+        return match base.as_str() {
+            s if s.contains("pinyin") || s.contains("rime") || s.contains("wubi") => Some("zh-CN"),
+            s if s.contains("chewing") || s.contains("bopomofo") || s.contains("cangjie") => Some("zh-TW"),
+            s if s.contains("mozc") || s.contains("anthy") || s.contains("kkc") => Some("ja"),
+            s if s.contains("hangul") => Some("ko"),
+            s if s.contains("bamboo") || s.contains("unikey") => Some("vi"),
+            _ => None,
+        };
     }
+    match base.as_str() {
+        "us" | "gb" | "uk" | "ie" | "au" | "nz" => Some("en"),
+        "br" | "pt" => Some("pt"),
+        "pl" => Some("pl"),
+        "de" | "at" | "ch" => Some("de"),
+        "es" | "latam" => Some("es"),
+        "fr" | "be" | "ca" => Some("fr"),
+        "it" => Some("it"),
+        "cz" => Some("cs"),
+        "hu" => Some("hu"),
+        "ru" => Some("ru"),
+        "tr" => Some("tr"),
+        "vn" => Some("vi"),
+        "jp" => Some("ja"),
+        "kr" => Some("ko"),
+        "cn" => Some("zh-CN"),
+        "tw" => Some("zh-TW"),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_input_sources(raw: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = raw;
+    while let Some(open) = rest.find('(') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find(')') else { break };
+        let tuple = &rest[..close];
+        rest = &rest[close + 1..];
+        let parts: Vec<&str> = tuple
+            .split(',')
+            .map(|s| s.trim().trim_matches('\'').trim_matches('"'))
+            .collect();
+        if parts.len() >= 2 {
+            if let Some(code) = map_xkb_source(parts[0], parts[1]) {
+                if !out.iter().any(|x| x == code) {
+                    out.push(code.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Languages for which the user has a keyboard layout or IME installed in GNOME.
+pub fn typed_languages() -> Vec<String> {
+    gsettings_raw_get("org.gnome.desktop.input-sources", "sources")
+        .map(|s| parse_input_sources(&s))
+        .unwrap_or_default()
 }
 
 pub(crate) fn gsettings_set(schema: &str, key: &str, value: &str) -> bool {
@@ -128,7 +201,7 @@ pub struct SystemLook {
     pub transparency: bool,
     pub animations: bool,
     pub h24: bool,
-    pub polish: bool,
+    pub language: &'static str,
     pub accent: Option<u32>,
 }
 
@@ -139,8 +212,7 @@ pub fn system_look() -> SystemLook {
     let animations = gsettings_get("org.gnome.desktop.interface", "enable-animations").is_none_or(|v| v != "false");
     let clock = gsettings_get("org.gnome.desktop.interface", "clock-format").unwrap_or_default();
     let h24 = !clock.contains("12h");
-    let lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default().to_lowercase();
-    let polish = lang.starts_with("pl");
+    let language = system_lang();
     let accent = gsettings_get("org.gnome.desktop.interface", "accent-color").and_then(|s| match s.as_str() {
         "blue" => Some(0x3584e4),
         "teal" => Some(0x2190a4),
@@ -153,7 +225,7 @@ pub fn system_look() -> SystemLook {
         "slate" => Some(0x6f8396),
         _ => None,
     });
-    SystemLook { dark, transparency: true, animations, h24, polish, accent }
+    SystemLook { dark, transparency: true, animations, h24, language, accent }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -583,5 +655,13 @@ mod tests {
         assert_eq!(linux_settings_cmd("taskmgr.exe"), Some(("gnome-system-monitor", &[][..])));
         assert_eq!(linux_settings_cmd("windowsdefender:"), Some(("gnome-control-center", &["privacy"][..])));
         assert_eq!(linux_settings_cmd("https://example.com"), None);
+    }
+    #[test]
+    fn parses_gnome_input_sources() {
+        assert_eq!(
+            parse_input_sources("[('xkb', 'br'), ('xkb', 'us+intl'), ('ibus', 'mozc-jp')]"),
+            vec!["pt", "en", "ja"]
+        );
+        assert!(parse_input_sources("@a(ss) []").is_empty());
     }
 }

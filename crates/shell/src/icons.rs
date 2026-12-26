@@ -13,7 +13,7 @@ pub const FACE: &str = "face:";
 pub const BIG: &str = "big:";
 
 /// Slow; runs on a worker thread.
-pub fn load(key: &str) -> Option<Pixels> {
+pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     if let Some(p) = key.strip_prefix("preview:") {
         return apps::preview(p, 256);
     }
@@ -34,7 +34,9 @@ pub fn load(key: &str) -> Option<Pixels> {
     if (key.starts_with('/') || key.contains(":\\")) && ["png", "jpg", "jpeg", "ico", "webp", "bmp", "svg"].contains(&ext.as_str()) {
         return image::load(key, 96).ok();
     }
-    apps::icon(key, SIZE.load(Relaxed))
+    let sz = SIZE.load(Relaxed);
+    apps::icon(key, sz)
         .or_else(|| apps::sender_icon(key))
-        .or_else(|| smooth_platform::wins::icon_for_app(key, SIZE.load(Relaxed)))
+        .or_else(|| window.and_then(|h| smooth_platform::wins::window_icon(h, sz)))
+        .or_else(|| smooth_platform::wins::icon_for_app(key, sz))
 }

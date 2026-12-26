@@ -33,6 +33,33 @@ impl Thumbs {
         let active: Vec<isize> = list.iter().map(|&(s, _)| s).collect();
         self.cache.retain(|k, _| active.contains(k));
     }
+    /// Re-establish XComposite connection after a graphics/display reset.
+    pub fn recover(&mut self) {
+        self.cache.clear();
+        if self.conn.is_none() && std::env::var_os("DISPLAY").is_some() {
+            self.conn = RustConnection::connect(None).ok().and_then(|(c, _)| {
+                composite::query_version(&c, 0, 4).ok()?.reply().ok()?;
+                Some(c)
+            });
+        }
+    }
+    /// True while XComposite is connected (or running headless).
+    pub fn healthy(&self) -> bool {
+        self.conn.is_some() || std::env::var_os("DISPLAY").is_none()
+    }
+    /// Whether `list` is the exact set of thumbnails currently shown.
+    pub fn shows(&self, list: &[(isize, Rect)]) -> bool {
+        self.shown.len() == list.len()
+            && self
+                .shown
+                .iter()
+                .zip(list)
+                .all(|((a, ra, _), (b, rb))| a == b && (ra.x - rb.x).abs() < 0.5 && (ra.y - rb.y).abs() < 0.5 && (ra.w - rb.w).abs() < 0.5 && (ra.h - rb.h).abs() < 0.5)
+    }
+    /// Whether at least one window in `list` currently has a cached/live thumbnail.
+    pub fn any(&self, list: &[(isize, Rect)]) -> bool {
+        !list.is_empty() && list.iter().any(|(src, _)| self.shown.iter().any(|(s, _, _)| s == src))
+    }
     pub fn clear(&mut self) {
         self.shown.clear();
         self.cache.clear();

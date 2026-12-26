@@ -104,7 +104,7 @@ fn disk_io_ms() -> HashMap<String, u64> {
 }
 
 impl Sampler {
-    pub fn sample(&mut self) -> Stats {
+    pub fn sample(&mut self, disks: bool, disk_activity: bool) -> Stats {
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
@@ -119,27 +119,41 @@ impl Sampler {
             up = tx.saturating_sub(t0) as f64 / s;
         }
         self.net = Some((rx, tx, now));
-        let mut disks = disks_with_dev();
-        let io = disk_io_ms();
-        for (d, dev) in &mut disks {
-            if let Some(&io_ms) = io.get(dev.as_str()) {
-                if let Some(&(prev_ms, prev_at)) = self.drives.get(dev.as_str()) {
-                    let elapsed_ms = (now - prev_at).as_secs_f32() * 1000.0;
-                    if elapsed_ms > 10.0 {
-                        d.busy = (io_ms.saturating_sub(prev_ms) as f32 / elapsed_ms).clamp(0.0, 1.0);
+        let disks = if disks {
+            let mut list = disks_with_dev();
+            if disk_activity {
+                let io = disk_io_ms();
+                for (d, dev) in &mut list {
+                    if let Some(&io_ms) = io.get(dev.as_str()) {
+                        if let Some(&(prev_ms, prev_at)) = self.drives.get(dev.as_str()) {
+                            let elapsed_ms = (now - prev_at).as_secs_f32() * 1000.0;
+                            if elapsed_ms > 10.0 {
+                                d.busy = (io_ms.saturating_sub(prev_ms) as f32 / elapsed_ms).clamp(0.0, 1.0);
+                            }
+                        }
+                        self.drives.insert(dev.clone(), (io_ms, now));
                     }
                 }
-                self.drives.insert(dev.clone(), (io_ms, now));
+            } else {
+                self.drives.clear();
             }
-        }
+            list.into_iter().map(|(d, _)| d).collect()
+        } else {
+            self.drives.clear();
+            vec![]
+        };
         Stats {
             cpu: if first || dt == 0 { 0.0 } else { (1.0 - di as f32 / dt as f32).clamp(0.0, 1.0) },
             mem_used,
             mem_total,
-            disks: disks.into_iter().map(|(d, _)| d).collect(),
+            disks,
             down,
             up,
         }
+    }
+    pub fn clear_top(&mut self) {
+        self.per_process.clear();
+        self.process_total = 0;
     }
     pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
         let mut out: Vec<Process> = vec![];

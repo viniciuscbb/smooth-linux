@@ -7,8 +7,8 @@ use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    self, AtomEnum, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-    PropMode, StackMode, VisualClass, WindowClass,
+    self, AtomEnum, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, PropMode, StackMode, VisualClass, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -240,6 +240,74 @@ pub fn finish(_time: Duration) -> bool {
 pub fn settle() {}
 
 pub fn place(_args: &[String]) {}
+
+/// Toggle showing the desktop via EWMH `_NET_SHOWING_DESKTOP`.
+pub fn toggle_desktop() -> bool {
+    if std::env::var_os("DISPLAY").is_none() {
+        return false;
+    }
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else { return false };
+    let root = conn.setup().roots[screen_num].root;
+    let Some(atom) = intern(&conn, b"_NET_SHOWING_DESKTOP") else { return false };
+    let showing = conn
+        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32()?.next())
+        .unwrap_or(0);
+    let next = if showing == 0 { 1 } else { 0 };
+    let ev = ClientMessageEvent::new(32, root, atom, [next, 0, 0, 0, 0]);
+    let ok = conn
+        .send_event(false, root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT, ev)
+        .is_ok();
+    let _ = conn.flush();
+    ok
+}
+
+/// Open the desktop's Run dialog if available.
+pub fn run_dialog() -> bool {
+    Command::new("xdotool")
+        .args(["key", "Alt+F2"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// The monitor's usable work area (`left, top, right, bottom`) from EWMH `_NET_WORKAREA`.
+pub fn work_area(monitor: isize) -> Option<(i32, i32, i32, i32)> {
+    let m = crate::util::monitors().into_iter().find(|x| x.id == monitor)?;
+    if std::env::var_os("DISPLAY").is_none() {
+        return Some((m.x, m.y, m.x + m.w, m.y + m.h));
+    }
+    let (conn, screen_num) = RustConnection::connect(None).ok()?;
+    let root = conn.setup().roots[screen_num].root;
+    let atom = intern(&conn, b"_NET_WORKAREA")?;
+    let vals: Vec<u32> = conn
+        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4)
+        .ok()?
+        .reply()
+        .ok()?
+        .value32()?
+        .collect();
+    if vals.len() < 4 {
+        return Some((m.x, m.y, m.x + m.w, m.y + m.h));
+    }
+    let (wx, wy, ww, wh) = (vals[0] as i32, vals[1] as i32, vals[2] as i32, vals[3] as i32);
+    let l = wx.max(m.x);
+    let t = wy.max(m.y);
+    let r = (wx + ww).min(m.x + m.w);
+    let b = (wy + wh).min(m.y + m.h);
+    Some((l, t, r.max(l), b.max(t)))
+}
+
+/// Whether the monitor's work area still reaches into the strip reserved for the bar.
+pub fn strip_uncovered(work: (i32, i32, i32, i32), m: &Monitor, top: bool, height: i32) -> bool {
+    if height <= 0 {
+        return false;
+    }
+    if top { work.1 < m.y + height } else { work.3 > m.y + m.h - height }
+}
 
 fn intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
     conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)

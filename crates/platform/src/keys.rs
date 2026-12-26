@@ -18,6 +18,8 @@ pub enum Key {
     Win,
     App(usize, bool),
     Quick,
+    Notifications,
+    Sound,
     Tray,
     Search,
     Clips,
@@ -27,14 +29,18 @@ pub enum Key {
     VolumeUp,
     VolumeDown,
     Mute,
+    Native(u16, bool),
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static SNIP: AtomicU64 = AtomicU64::new(0);
 pub static WIN: AtomicBool = AtomicBool::new(true);
+/// In games, keep bare Super opening Smooth even while other desktop chords are left alone.
+pub static WIN_ONLY: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(true);
+pub static NOTES: AtomicBool = AtomicBool::new(false);
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 
 static WAKE_PIPE: OnceLock<(i32, i32)> = OnceLock::new();
@@ -185,28 +191,64 @@ fn release_key(saved: &mut HashMap<String, String>, schema: &str, key: &str) {
     }
 }
 
-fn apply_gnome_keys(win: bool, clips: bool, alt_tab: bool) {
+fn claim_strip_many(saved: &mut HashMap<String, String>, schema: &str, key: &str, needles: &[&str]) {
+    let id = format!("{schema}|{key}");
+    let orig = saved
+        .get(&id)
+        .cloned()
+        .or_else(|| crate::util::gsettings_raw_get(schema, key));
+    let Some(orig) = orig else { return };
+    let mut cur = orig.clone();
+    let mut changed = false;
+    for &n in needles {
+        if let Some(u) = strip_gvariant_binding(&cur, n) {
+            cur = u;
+            changed = true;
+        }
+    }
+    if changed {
+        if !saved.contains_key(&id) {
+            saved.insert(id, orig);
+            save_gnome_map(saved);
+        }
+        let _ = crate::util::gsettings_set(schema, key, &cur);
+    } else if saved.contains_key(&id) {
+        release_key(saved, schema, key);
+    }
+}
+
+fn apply_gnome_keys(win: bool, win_only: bool, clips: bool, notes: bool, alt_tab: bool) {
     let _lock = GNOME_LOCK.get_or_init(|| Mutex::new(())).lock();
     let mut saved = load_saved_gnome();
-    if win {
+    if win || win_only {
         claim_key(&mut saved, "org.gnome.mutter", "overlay-key", "''");
+    } else {
+        release_key(&mut saved, "org.gnome.mutter", "overlay-key");
+    }
+    if win {
         claim_key(&mut saved, "org.gnome.shell.keybindings", "toggle-application-view", "@as []");
         claim_strip(&mut saved, "org.gnome.shell.keybindings", "toggle-overview", "<Super>s");
         for i in 1..=9 {
             claim_key(&mut saved, "org.gnome.shell.keybindings", &format!("switch-to-application-{i}"), "@as []");
         }
     } else {
-        release_key(&mut saved, "org.gnome.mutter", "overlay-key");
         release_key(&mut saved, "org.gnome.shell.keybindings", "toggle-application-view");
         release_key(&mut saved, "org.gnome.shell.keybindings", "toggle-overview");
         for i in 1..=9 {
             release_key(&mut saved, "org.gnome.shell.keybindings", &format!("switch-to-application-{i}"));
         }
     }
+    let mut tray_strip = vec![];
     if clips {
-        claim_strip(&mut saved, "org.gnome.shell.keybindings", "toggle-message-tray", "<Super>v");
-    } else {
+        tray_strip.push("<Super>v");
+    }
+    if win && notes {
+        tray_strip.push("<Super>n");
+    }
+    if tray_strip.is_empty() {
         release_key(&mut saved, "org.gnome.shell.keybindings", "toggle-message-tray");
+    } else {
+        claim_strip_many(&mut saved, "org.gnome.shell.keybindings", "toggle-message-tray", &tray_strip);
     }
     if alt_tab {
         claim_strip(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-windows", "<Alt>Tab");
@@ -361,7 +403,9 @@ pub fn start(post: Post<Key>) {
         let kc_v = find(b'v' as u32).unwrap_or(0);
         let kc_a = find(b'a' as u32).unwrap_or(0);
         let kc_b = find(b'b' as u32).unwrap_or(0);
+        let kc_n = find(b'n' as u32).unwrap_or(0);
         let kc_s = find(b's' as u32).unwrap_or(0);
+        let kc_esc = find(0xff1b).unwrap_or(0);
         let kc_tab = find(0xff09).unwrap_or(0);
         let kc_super_l = find(0xffeb).unwrap_or(0);
         let kc_super_r = find(0xffec).unwrap_or(0);
@@ -387,16 +431,23 @@ pub fn start(post: Post<Key>) {
             }
         };
 
-        let apply_grabs = |win: bool, clips: bool, alt_tab: bool, volume: bool| {
-            apply_gnome_keys(win, clips, alt_tab);
+        let apply_grabs = |win: bool, win_only: bool, clips: bool, notes: bool, alt_tab: bool, volume: bool| {
+            apply_gnome_keys(win, win_only, clips, notes, alt_tab);
             let _ = conn.ungrab_key(xproto::Grab::ANY, root, ModMask::ANY);
             if clips {
                 grab_combo(kc_v, ModMask::M4);
+            }
+            if win || win_only {
+                grab_combo(kc_esc, ModMask::CONTROL);
             }
             if win {
                 grab_combo(kc_a, ModMask::M4);
                 grab_combo(kc_b, ModMask::M4);
                 grab_combo(kc_s, ModMask::M4);
+                grab_combo(kc_v, ModMask::M4 | ModMask::CONTROL);
+                if notes {
+                    grab_combo(kc_n, ModMask::M4);
+                }
                 for &d in &digit_codes {
                     grab_combo(d, ModMask::M4);
                     grab_combo(d, ModMask::M4 | ModMask::SHIFT);
@@ -416,11 +467,13 @@ pub fn start(post: Post<Key>) {
 
         let mut cur_cfg = (
             WIN.load(Relaxed),
+            WIN_ONLY.load(Relaxed),
             CLIPS.load(Relaxed),
+            NOTES.load(Relaxed),
             ALT_TAB.load(Relaxed),
             VOLUME.load(Relaxed),
         );
-        apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3);
+        apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3, cur_cfg.4, cur_cfg.5);
 
         let (wake_r, _) = wake_pipe();
         let xfd = conn.stream().as_raw_fd();
@@ -447,13 +500,15 @@ pub fn start(post: Post<Key>) {
             }
             let want_cfg = (
                 WIN.load(Relaxed),
+                WIN_ONLY.load(Relaxed),
                 CLIPS.load(Relaxed),
+                NOTES.load(Relaxed),
                 ALT_TAB.load(Relaxed),
                 VOLUME.load(Relaxed),
             );
             if want_cfg != cur_cfg {
                 cur_cfg = want_cfg;
-                apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3);
+                apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3, cur_cfg.4, cur_cfg.5);
             }
 
             while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -468,7 +523,7 @@ pub fn start(post: Post<Key>) {
                             mark_snip();
                         }
                         if kc != 0 && (kc == kc_super_l || kc == kc_super_r) {
-                            if WIN.load(Relaxed) && super_armed.is_none() && !SWITCHING.load(Relaxed) {
+                            if (WIN.load(Relaxed) || WIN_ONLY.load(Relaxed)) && super_armed.is_none() && !SWITCHING.load(Relaxed) {
                                 super_armed = Some((kc, Instant::now()));
                             }
                         } else {
@@ -481,7 +536,7 @@ pub fn start(post: Post<Key>) {
                         if let Some((armed_kc, at)) = super_armed {
                             if kc == armed_kc {
                                 super_armed = None;
-                                if WIN.load(Relaxed)
+                                if (WIN.load(Relaxed) || WIN_ONLY.load(Relaxed))
                                     && !SWITCHING.load(Relaxed)
                                     && at.elapsed() < Duration::from_millis(650)
                                 {
@@ -518,6 +573,7 @@ pub fn start(post: Post<Key>) {
                         let kc = kp.detail;
                         let state = kp.state;
                         let shift_on = state.contains(KeyButMask::SHIFT);
+                        let ctrl_on = state.contains(KeyButMask::CONTROL);
                         let super_on = state.contains(KeyButMask::MOD4);
                         let alt_on = state.contains(KeyButMask::MOD1);
 
@@ -567,10 +623,16 @@ pub fn start(post: Post<Key>) {
                             post(Key::VolumeDown);
                         } else if kc != 0 && kc == kc_vol_mute && VOLUME.load(Relaxed) {
                             post(Key::Mute);
-                        } else if super_on && kc == kc_v && CLIPS.load(Relaxed) {
+                        } else if ctrl_on && !shift_on && !alt_on && !super_on && kc == kc_esc && (WIN.load(Relaxed) || WIN_ONLY.load(Relaxed)) {
+                            post(Key::Win);
+                        } else if super_on && ctrl_on && kc == kc_v && WIN.load(Relaxed) {
+                            post(Key::Sound);
+                        } else if super_on && !ctrl_on && kc == kc_v && CLIPS.load(Relaxed) {
                             post(Key::Clips);
                         } else if super_on && kc == kc_a && WIN.load(Relaxed) {
                             post(Key::Quick);
+                        } else if super_on && kc == kc_n && WIN.load(Relaxed) && NOTES.load(Relaxed) {
+                            post(Key::Notifications);
                         } else if super_on && kc == kc_b && WIN.load(Relaxed) {
                             post(Key::Tray);
                         } else if super_on && !shift_on && kc == kc_s && WIN.load(Relaxed) {

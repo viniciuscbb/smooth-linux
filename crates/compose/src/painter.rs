@@ -39,7 +39,10 @@ pub struct Shared {
     pub(crate) fonts: RefCell<FontSystem>,
     pub(crate) swash: RefCell<SwashCache>,
     family: RefCell<Option<String>>,
+    locale: RefCell<String>,
     widths: RefCell<Widths>,
+    /// Texts that did not fit; only kept once `cut()` has been asked for.
+    cut: RefCell<Option<Vec<String>>>,
 }
 
 impl Shared {
@@ -51,8 +54,22 @@ impl Shared {
             fonts: RefCell::new(fonts),
             swash: RefCell::new(SwashCache::new()),
             family: RefCell::new(default_fam),
+            locale: RefCell::new(String::new()),
             widths: RefCell::new(HashMap::new()),
+            cut: RefCell::new(None),
         })
+    }
+    /// Language tag (such as `zh-TW` or `ja`) for text layout caches.
+    pub fn set_locale(&self, tag: &str) {
+        let mut loc = self.locale.borrow_mut();
+        if *loc != tag {
+            *loc = tag.into();
+            self.widths.borrow_mut().clear();
+        }
+    }
+    /// Texts that had to end with `…` since the last call, and starts recording them.
+    pub fn cut(&self) -> Vec<String> {
+        self.cut.borrow_mut().replace(vec![]).unwrap_or_default()
     }
     /// Empty name: use the system default sans-serif typeface (`Inter` if installed).
     pub fn set_family(&self, name: &str) {
@@ -392,7 +409,13 @@ impl<'a> Painter<'a> {
         let fam = self.shared.family.borrow().clone();
         let attrs = Shared::make_attrs(&fam, t.weight);
         let draw_str: String = if !t.wrap && a.w > 8.0 {
-            ellipsize(&mut fonts, s, attrs, px_size, line_h, a.w * k)
+            let e = ellipsize(&mut fonts, s, attrs, px_size, line_h, a.w * k);
+            if e != s {
+                if let Some(cut) = self.shared.cut.borrow_mut().as_mut() {
+                    cut.push(s.to_string());
+                }
+            }
+            e
         } else {
             s.to_string()
         };

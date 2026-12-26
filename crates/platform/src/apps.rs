@@ -588,6 +588,10 @@ fn resolve_icon_path(name: &str) -> Option<String> {
     found
 }
 
+pub fn has_icon(id: &str) -> bool {
+    resolve_icon_path(id).is_some()
+}
+
 pub fn icon(id: &str, px: i32) -> Option<Pixels> {
     if let Some(app_id) = id.strip_prefix(STEAM) {
         if let Some(p) = resolve_icon_path(&format!("steam_icon_{app_id}")) {

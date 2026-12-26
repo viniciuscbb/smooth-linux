@@ -96,6 +96,36 @@ pub fn set_plan(_id: u128) -> bool {
     false
 }
 
+pub enum Pick {
+    Refresh,
+    Mode(Mode),
+    Plan(u128),
+}
+
+/// Read and switch power profiles off the main thread so Quick Settings opens immediately.
+pub fn schemes(post: Post<(Option<Mode>, Vec<Plan>)>) -> Sender<Pick> {
+    let (tx, rx) = channel::<Pick>();
+    crate::util::thread("power", move || {
+        while let Ok(first) = rx.recv() {
+            let mut next = first;
+            for later in rx.try_iter() {
+                next = later;
+            }
+            match next {
+                Pick::Refresh => {}
+                Pick::Mode(m) => {
+                    let _ = set_mode(m);
+                }
+                Pick::Plan(id) => {
+                    let _ = set_plan(id);
+                }
+            }
+            post((mode(), plans()));
+        }
+    });
+    tx
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
     pub monitor: isize,

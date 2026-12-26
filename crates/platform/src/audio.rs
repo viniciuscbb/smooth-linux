@@ -271,7 +271,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU64 = AtomicU64::new(0);
 
-pub fn listen(post: Post<[f32; BANDS]>) {
+pub fn listen(_app: String, post: Post<[f32; BANDS]>) {
     let me = LISTENING.fetch_add(1, Relaxed) + 1;
     crate::util::thread("levels", move || {
         let mut t = 0.0f32;

@@ -193,8 +193,8 @@ pub fn draw_glyph(pm: &mut Pixmap, glyph: char, a: Rect, size: f32, col: Color, 
                 d.stroke_path(&p);
             }
         }
-        // RESTART \u{E777}
-        '\u{E777}' => {
+        // RESTART \u{E777} & REFRESH \u{E72C}
+        '\u{E777}' | '\u{E72C}' => {
             d.arc(12.0, 12.0, 7.2, -0.9, 4.0);
             d.poly(&[(14.2, 4.0), (17.2, 6.5), (13.8, 8.2)], false);
         }

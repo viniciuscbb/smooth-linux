@@ -47,7 +47,15 @@ pub mod vk {
     pub const VK_9: VIRTUAL_KEY = VIRTUAL_KEY(b'9' as u16);
     pub const VK_A: VIRTUAL_KEY = VIRTUAL_KEY(b'A' as u16);
     pub const VK_C: VIRTUAL_KEY = VIRTUAL_KEY(b'C' as u16);
+    pub const VK_D: VIRTUAL_KEY = VIRTUAL_KEY(b'D' as u16);
+    pub const VK_E: VIRTUAL_KEY = VIRTUAL_KEY(b'E' as u16);
+    pub const VK_G: VIRTUAL_KEY = VIRTUAL_KEY(b'G' as u16);
+    pub const VK_I: VIRTUAL_KEY = VIRTUAL_KEY(b'I' as u16);
+    pub const VK_L: VIRTUAL_KEY = VIRTUAL_KEY(b'L' as u16);
+    pub const VK_M: VIRTUAL_KEY = VIRTUAL_KEY(b'M' as u16);
     pub const VK_P: VIRTUAL_KEY = VIRTUAL_KEY(b'P' as u16);
+    pub const VK_R: VIRTUAL_KEY = VIRTUAL_KEY(b'R' as u16);
+    pub const VK_S: VIRTUAL_KEY = VIRTUAL_KEY(b'S' as u16);
     pub const VK_V: VIRTUAL_KEY = VIRTUAL_KEY(b'V' as u16);
     pub const VK_X: VIRTUAL_KEY = VIRTUAL_KEY(b'X' as u16);
     pub const VK_APPS: VIRTUAL_KEY = VIRTUAL_KEY(0x5D);
@@ -63,6 +71,14 @@ pub enum Button {
     Middle,
 }
 
+/// Composition from an input method (such as Chinese, Japanese or Korean).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ime {
+    Preedit(String, usize),
+    Commit(String),
+    End,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
     Move(isize, i32, i32),
@@ -73,6 +89,7 @@ pub enum Ev {
     Wheel(isize, i32, i32, i32),
     Key(u16),
     Char(char),
+    Ime(Ime),
     Active(isize, bool),
     Shell(u32, isize),
     Clipboard,
@@ -81,6 +98,7 @@ pub enum Ev {
     Resumed,
     Visible(bool),
     Power,
+    Strip,
     Explorer,
     Ending,
     Call(Call),
@@ -709,6 +727,14 @@ pub fn pump_x11() {
         }
     }
 }
+
+pub fn cancel_ime(_h: isize) {}
+
+pub fn cursor_confined() -> bool {
+    false
+}
+
+pub fn release_cursor() {}
 
 #[cfg(test)]
 mod tests {

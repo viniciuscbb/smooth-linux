@@ -320,6 +320,51 @@ pub fn minimize(h: isize) {
     let _ = with_x11(|wx| Some(send_ewmh_cached(wx, h as u32, b"WM_CHANGE_STATE", [3, 0, 0, 0, 0])));
 }
 
+/// Maximise (`up == true`), or restore a maximised window / minimise a normal one (`up == false`).
+pub fn resize(h: isize, up: bool) {
+    if h == 0 {
+        return;
+    }
+    let _ = with_x11(|wx| {
+        let wid = h as u32;
+        let max_h = cached_atom(wx, b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+        let max_v = cached_atom(wx, b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+        if up {
+            Some(send_ewmh_cached(wx, wid, b"_NET_WM_STATE", [1, max_h, max_v, 2, 0]))
+        } else {
+            let states = win_states_cached(wx, wid);
+            if states.contains(&max_h) || states.contains(&max_v) {
+                Some(send_ewmh_cached(wx, wid, b"_NET_WM_STATE", [0, max_h, max_v, 2, 0]))
+            } else {
+                Some(send_ewmh_cached(wx, wid, b"WM_CHANGE_STATE", [3, 0, 0, 0, 0]))
+            }
+        }
+    });
+}
+
+/// True when `process` currently owns an open popup/menu window not listed in `known`.
+pub fn menu_of(process: u32, known: impl Fn(isize) -> bool) -> bool {
+    if process == 0 {
+        return false;
+    }
+    with_x11(|wx| {
+        let fg = cached_atom(wx, b"_NET_ACTIVE_WINDOW")
+            .and_then(|a| get_prop_u32_vec(&wx.conn, wx.root, a).first().copied())
+            .unwrap_or(0);
+        if fg != 0 && !known(fg as isize) && win_pid_cached(wx, fg) == process {
+            return Some(true);
+        }
+        Some(false)
+    })
+    .unwrap_or(false)
+}
+
+pub fn shell_overlay(_h: isize) -> bool {
+    false
+}
+
+pub fn hide_bubble(_h: isize) {}
+
 pub fn close(h: isize) {
     if h == 0 {
         return;
@@ -399,6 +444,7 @@ pub enum Change {
     Foreground,
     Moved,
     Taskbar,
+    Bubble(isize),
 }
 
 pub fn watch(post: Post<Change>) {
@@ -498,6 +544,10 @@ pub fn window_icon(hwnd: isize, target_px: i32) -> Option<crate::image::Pixels> 
     } else {
         Some(trimmed)
     }
+}
+
+pub fn icon(hwnd: isize) -> Option<crate::image::Pixels> {
+    window_icon(hwnd, 64)
 }
 
 pub fn icon_for_app(app_id: &str, target_px: i32) -> Option<crate::image::Pixels> {

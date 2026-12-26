@@ -40,7 +40,11 @@ fn extract_quoted(line: &str) -> Option<String> {
 pub fn start(post: Post<Event>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     let list = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Note>::new()));
+    let child_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let list_cmd = list.clone();
+    let pid_cmd = child_pid.clone();
+    let alive_cmd = alive.clone();
     let post_cmd = post.clone();
 
     crate::util::thread("notify-cmd", move || {
@@ -52,6 +56,14 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 Cmd::Look => {}
             }
             post_cmd(Event::All(g.clone(), vec![]));
+        }
+        // Sender dropped (notifications disabled): terminate dbus-monitor cleanly.
+        alive_cmd.store(false, std::sync::atomic::Ordering::Relaxed);
+        let pid = pid_cmd.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if pid != 0 {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
         }
     });
 
@@ -65,12 +77,21 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             post(Event::Denied);
             return;
         };
+        if !alive.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        child_pid.store(child.id(), std::sync::atomic::Ordering::Relaxed);
         let Some(stdout) = child.stdout.take() else { return };
         let reader = BufReader::new(stdout);
         let mut collecting = false;
         let mut strings: Vec<String> = vec![];
         let mut next_id = 1u32;
         for line in reader.lines().map_while(Result::ok) {
+            if !alive.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             if line.contains("member=Notify") {
                 collecting = true;
                 strings.clear();
@@ -101,6 +122,9 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 }
             }
         }
+        child_pid.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = child.kill();
+        let _ = child.wait();
     });
     tx
 }
