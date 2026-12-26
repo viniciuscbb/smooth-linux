@@ -584,6 +584,16 @@ pub fn capture(h: Option<isize>) {
     CAPTURED.set(h);
 }
 
+/// Release any implicit X11 pointer grab held by the main shell connection so another connection
+/// (such as the XDND drag-out thread) can cleanly grab the pointer while the mouse button is held.
+pub fn ungrab_pointer() {
+    CAPTURED.set(None);
+    let Ok(mut guard) = xstate().lock() else { return };
+    let Some(xs) = guard.as_mut() else { return };
+    let _ = xs.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+    let _ = xs.conn.sync();
+}
+
 pub fn focus(h: isize) {
     if h == 0 {
         return;

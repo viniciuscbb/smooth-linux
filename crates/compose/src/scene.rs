@@ -564,10 +564,10 @@ fn node_transform(n: &Node, now: Instant, parent_tf: Transform) -> (Transform, f
 
     let (cx, cy) = n.center.unwrap_or((n.anchor.0 * w, n.anchor.1 * h));
     let mut tf = parent_tf.pre_translate(x, y);
-    if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 || rot.abs() > 1e-3 {
+    if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 || rot.abs() > 1e-4 {
         tf = tf.pre_translate(cx, cy);
-        if rot.abs() > 1e-3 {
-            tf = tf.pre_rotate(rot);
+        if rot.abs() > 1e-4 {
+            tf = tf.pre_rotate(rot.to_degrees());
         }
         tf = tf.pre_scale(sx, sy).pre_translate(-cx, -cy);
     }
@@ -808,6 +808,8 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
         || !n.y.settled(now)
         || !n.w.settled(now)
         || !n.h.settled(now)
+        || !n.scale_x.settled(now)
+        || !n.scale_y.settled(now)
         || !n.radius.settled(now);
     let (tf, w, h, radius) = node_transform(&n, now, parent_tf);
 

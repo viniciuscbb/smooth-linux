@@ -615,6 +615,9 @@ impl App {
             }
             Tick::Haul => self.haul(),
             Tick::Look => {
+                if !self.run.trial && self.st.cfg.general.replace_taskbar && taskbar::top_bar_needs_reload() {
+                    taskbar::cover_again();
+                }
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }

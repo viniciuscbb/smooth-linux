@@ -58,6 +58,10 @@ pub struct Glass {
     pub content: Visual,
     pub above: Visual,
     pub(crate) anchor: Cell<(f32, f32)>,
+    rest_target: RefCell<Option<Visual>>,
+    initialized: Cell<bool>,
+    pressed: Cell<bool>,
+    lifted: Cell<f32>,
     visible: Cell<bool>,
     leaving_until: Cell<Option<Instant>>,
     anim: RefCell<ShapeAnim>,
@@ -99,6 +103,10 @@ impl Glass {
             content,
             above,
             anchor: Cell::new((0.5, 0.5)),
+            rest_target: RefCell::new(None),
+            initialized: Cell::new(false),
+            pressed: Cell::new(false),
+            lifted: Cell::new(0.0),
             visible: Cell::new(false),
             leaving_until: Cell::new(None),
             anim: RefCell::new(ShapeAnim {
@@ -143,9 +151,26 @@ impl Glass {
         v.set_size(w, h);
         Ok(())
     }
+    fn sync_rest(&self, x: f32, y: f32, w: f32, h: f32) {
+        if let Some(v) = self.rest_target.borrow().as_ref() {
+            let (ax, ay) = self.anchor.get();
+            v.set_center(x + ax * w, y + ay * h);
+        }
+    }
+    /// Tie a parent carrier visual's scale/transform origin to this glass's resting anchor point
+    /// in overlay pixels (e.g. horizontal center of the bottom edge for bottom-anchored islands).
+    pub(crate) fn rest(&self, v: &Visual) -> crate::Result<()> {
+        let r = self.target().rect;
+        let (ax, ay) = self.anchor.get();
+        v.set_center(r.x + ax * r.w, r.y + ay * r.h);
+        *self.rest_target.borrow_mut() = Some(v.clone());
+        Ok(())
+    }
     pub fn set_anchor(&self, ax: f32, ay: f32) -> crate::Result<()> {
         self.anchor.set((ax, ay));
         self.root.set_anchor(ax, ay);
+        let r = self.target().rect;
+        self.sync_rest(r.x, r.y, r.w, r.h);
         Ok(())
     }
     pub fn anchor(&self) -> (f32, f32) {
@@ -153,15 +178,22 @@ impl Glass {
     }
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> crate::Result<()> {
         let now = Instant::now();
-        {
-            let mut a = self.anim.borrow_mut();
-            a.x.go(now, s.rect.x, spring);
-            a.y.go(now, s.rect.y, spring);
-            a.w.go(now, s.rect.w, spring);
-            a.h.go(now, s.rect.h, spring);
-            a.r.go(now, s.radius, spring);
+        let first = !self.initialized.replace(true);
+        let changed = {
+            let mut guard = self.anim.borrow_mut();
+            let a = &mut *guard;
+            let mut diff = first;
+            for (anim, target) in [(&mut a.x, s.rect.x), (&mut a.y, s.rect.y), (&mut a.w, s.rect.w), (&mut a.h, s.rect.h), (&mut a.r, s.radius)] {
+                if anim.target() != target || (spring.is_none() && !anim.settled(now)) {
+                    anim.go(now, target, spring);
+                    diff = true;
+                }
+            }
+            diff
+        };
+        if changed {
+            self.apply_shape(now, spring);
         }
-        self.apply_shape(now, spring);
         Ok(())
     }
     fn apply_shape(&self, now: Instant, spring: Option<Spring>) {
@@ -173,6 +205,7 @@ impl Glass {
         let cx = ax * w;
         let cy = ay * h;
         self.root.set_center(cx, cy);
+        self.sync_rest(x, y, w, h);
         for v in [&self.root, &self.body, &self.content, &self.above] {
             if v as *const _ == &self.root as *const _ {
                 v.spring_to(Prop::OffsetX, x, spring, now);
@@ -223,13 +256,21 @@ impl Glass {
         Ok(())
     }
     pub fn press(&self, down: bool, on: Option<Spring>) -> crate::Result<()> {
-        let target = if down { 0.96 } else { 1.0 };
+        if self.pressed.replace(down) == down {
+            return Ok(());
+        }
+        let r = self.target().rect;
+        self.root.set_center(r.w * 0.5, r.h * 0.5);
+        let target = if down { 0.955 } else { 1.0 };
         let now = Instant::now();
         self.root.spring_to(Prop::ScaleX, target, on, now);
         self.root.spring_to(Prop::ScaleY, target, on, now);
         Ok(())
     }
     pub fn lift(&self, dy: f32, on: Option<Spring>) -> crate::Result<()> {
+        if self.lifted.replace(dy) == dy {
+            return Ok(());
+        }
         let now = Instant::now();
         self.body.spring_to(Prop::OffsetY, dy, on, now);
         self.content.spring_to(Prop::OffsetY, dy, on, now);
@@ -237,21 +278,23 @@ impl Glass {
         Ok(())
     }
     pub fn pop_in(&self, from: (f32, f32), time: Duration) -> crate::Result<()> {
-        self.set_anchor(from.0, from.1)?;
-        self.visible.set(true);
-        self.leaving_until.set(None);
-        self.root.set_visible(true);
-        zoom(&self.root, Some(0.92), 1.0, time)?;
+        self.show()?;
+        if time.is_zero() {
+            return Ok(());
+        }
+        let r = self.target().rect;
+        self.root.set_center(from.0 - r.x, from.1 - r.y);
+        zoom(&self.root, Some(0.93), 1.0, time)?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         Ok(())
     }
     pub fn pop_out(&self, time: Duration) -> crate::Result<()> {
-        self.visible.set(false);
-        if time.is_zero() {
+        if time.is_zero() || !self.visible() {
             return self.hide();
         }
+        self.visible.set(false);
         self.leaving_until.set(Some(Instant::now() + time));
-        zoom(&self.root, None, 0.94, time)?;
+        zoom(&self.root, None, 0.96, time)?;
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         Ok(())
     }

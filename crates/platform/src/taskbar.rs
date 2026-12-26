@@ -3,6 +3,7 @@ use crate::util::{data_dir, home_dir, Monitor};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
@@ -38,48 +39,105 @@ const HIDE_PANEL_JS: &str = r#"import * as Main from 'resource:///org/gnome/shel
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 export default class SmoothHidePanelExtension extends Extension {
+    _apply() {
+        const box = this._box ?? Main.layoutManager.panelBox;
+        if (!box) return;
+        this._applying = true;
+        try {
+            try {
+                Main.layoutManager.removeChrome(box);
+            } catch (_) {}
+            Main.layoutManager.addChrome(box, {
+                affectsStruts: false,
+                trackFullscreen: false,
+                affectsInputRegion: false,
+            });
+            box.set_height(0);
+            box.hide();
+            if (Main.panel) {
+                Main.panel.hide();
+            }
+            if (typeof Main.layoutManager._queueUpdateRegions === 'function') {
+                Main.layoutManager._queueUpdateRegions();
+            }
+        } finally {
+            this._applying = false;
+        }
+    }
+
     enable() {
         const box = Main.layoutManager.panelBox;
         this._box = box;
-        try {
-            Main.layoutManager.removeChrome(box);
-        } catch (_) {}
-        Main.layoutManager.addChrome(box, {
-            affectsStruts: false,
-            trackFullscreen: false,
-        });
-        box.hide();
+        this._applying = false;
+        this._apply();
         this._visId = box.connect('notify::visible', () => {
-            if (box.visible) {
+            if (!this._applying && box.visible) {
                 box.hide();
             }
         });
-        if (typeof Main.layoutManager._queueUpdateRegions === 'function') {
-            Main.layoutManager._queueUpdateRegions();
+        this._heightId = box.connect('notify::height', () => {
+            if (!this._applying && box.height > 0) {
+                box.set_height(0);
+            }
+        });
+        if (Main.panel) {
+            this._panelVisId = Main.panel.connect('notify::visible', () => {
+                if (!this._applying && Main.panel.visible) {
+                    Main.panel.hide();
+                }
+            });
         }
+        this._monId = Main.layoutManager.connect('monitors-changed', () => {
+            this._apply();
+        });
     }
 
     disable() {
         const box = this._box ?? Main.layoutManager.panelBox;
-        if (this._visId) {
-            box.disconnect(this._visId);
-            this._visId = 0;
-        }
+        this._applying = true;
         try {
-            Main.layoutManager.removeChrome(box);
-        } catch (_) {}
-        Main.layoutManager.addChrome(box, {
-            affectsStruts: true,
-            trackFullscreen: true,
-        });
-        box.show();
-        if (typeof Main.layoutManager._queueUpdateRegions === 'function') {
-            Main.layoutManager._queueUpdateRegions();
+            if (this._visId && box) {
+                box.disconnect(this._visId);
+                this._visId = 0;
+            }
+            if (this._heightId && box) {
+                box.disconnect(this._heightId);
+                this._heightId = 0;
+            }
+            if (this._panelVisId && Main.panel) {
+                Main.panel.disconnect(this._panelVisId);
+                this._panelVisId = 0;
+            }
+            if (this._monId) {
+                Main.layoutManager.disconnect(this._monId);
+                this._monId = 0;
+            }
+            if (box) {
+                try {
+                    Main.layoutManager.removeChrome(box);
+                } catch (_) {}
+                Main.layoutManager.addChrome(box, {
+                    affectsStruts: true,
+                    trackFullscreen: true,
+                });
+                box.set_height(-1);
+                box.show();
+            }
+            if (Main.panel) {
+                Main.panel.show();
+            }
+            if (typeof Main.layoutManager._queueUpdateRegions === 'function') {
+                Main.layoutManager._queueUpdateRegions();
+            }
+        } finally {
+            this._applying = false;
+            this._box = null;
         }
-        this._box = null;
     }
 }
 "#;
+
+static TOP_BAR_NEEDS_RELOAD: AtomicBool = AtomicBool::new(false);
 
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
@@ -113,7 +171,8 @@ pub fn install_hide_panel_extension() -> bool {
 
 /// Remove the companion top-panel hider extension (used by `--uninstall`).
 pub fn remove_hide_panel_extension() {
-    ext_cmd("disable", HIDE_PANEL_UUID);
+    let _ = ext_cmd("disable", HIDE_PANEL_UUID);
+    remove_from_gsettings(HIDE_PANEL_UUID);
     if let Some(dir) = hide_panel_dir() {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -165,12 +224,66 @@ fn enabled_extensions() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn ext_cmd(action: &str, uuid: &str) {
-    let _ = Command::new("gnome-extensions")
+fn ext_cmd(action: &str, uuid: &str) -> bool {
+    Command::new("gnome-extensions")
         .args([action, uuid])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn format_gvariant_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "@as []".into();
+    }
+    let inner: Vec<String> = items.iter().map(|s| format!("'{}'", s.replace('\'', "\\'"))).collect();
+    format!("[{}]", inner.join(", "))
+}
+
+fn gsettings_set_ext_list(key: &str, items: &[String]) {
+    let val = format_gvariant_list(items);
+    let _ = Command::new("gsettings")
+        .args(["set", "org.gnome.shell", key, &val])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
+}
+
+/// Queue `uuid` in GNOME's `enabled-extensions` so it activates automatically as soon as GNOME Shell reloads.
+fn ensure_enabled_in_gsettings(uuid: &str) {
+    if let Some(raw) = crate::util::gsettings_get("org.gnome.shell", "disabled-extensions") {
+        let mut dis = parse_gvariant_list(&raw);
+        let before = dis.len();
+        dis.retain(|e| e != uuid);
+        if dis.len() != before {
+            gsettings_set_ext_list("disabled-extensions", &dis);
+        }
+    }
+    if let Some(raw) = crate::util::gsettings_get("org.gnome.shell", "enabled-extensions") {
+        let mut en = parse_gvariant_list(&raw);
+        if !en.iter().any(|e| e == uuid) {
+            en.push(uuid.to_string());
+            gsettings_set_ext_list("enabled-extensions", &en);
+        }
+    }
+}
+
+/// Remove `uuid` from GNOME's `enabled-extensions` so a queued extension never activates after Smooth exits.
+fn remove_from_gsettings(uuid: &str) {
+    if let Some(raw) = crate::util::gsettings_get("org.gnome.shell", "enabled-extensions") {
+        let mut en = parse_gvariant_list(&raw);
+        let before = en.len();
+        en.retain(|e| e != uuid);
+        if en.len() != before {
+            gsettings_set_ext_list("enabled-extensions", &en);
+        }
+    }
+}
+
+/// Whether GNOME Shell needs a one-time reload (`Alt+F2 -> r -> Enter` on X11) to discover `smooth-hide-panel@smooth-linux`.
+pub fn top_bar_needs_reload() -> bool {
+    TOP_BAR_NEEDS_RELOAD.load(Relaxed)
 }
 
 pub fn explorer_bars() -> Vec<isize> {
@@ -181,13 +294,40 @@ pub fn hidden() -> bool {
     note().exists()
 }
 
-pub fn hide() {
-    if hidden() {
-        return;
+fn enable_hide_panel() {
+    if hide_panel_loaded() {
+        let _ = ext_cmd("enable", HIDE_PANEL_UUID);
+        TOP_BAR_NEEDS_RELOAD.store(false, Relaxed);
+    } else {
+        ensure_enabled_in_gsettings(HIDE_PANEL_UUID);
+        TOP_BAR_NEEDS_RELOAD.store(true, Relaxed);
     }
+}
+
+fn apply_saved_hide() {
+    let Ok(text) = std::fs::read_to_string(note()) else { return };
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(uuid) = line.strip_prefix(DISABLE_PREFIX) {
+            if uuid == HIDE_PANEL_UUID {
+                enable_hide_panel();
+            } else {
+                let _ = ext_cmd("enable", uuid);
+            }
+        } else {
+            let _ = ext_cmd("disable", line);
+        }
+    }
+}
+
+pub fn hide() {
     let gnome = is_gnome_session();
     if gnome {
         install_hide_panel_extension();
+    }
+    if hidden() {
+        // Re-assert saved hide state (e.g. after a crash or once GNOME Shell has reloaded).
+        apply_saved_hide();
+        return;
     }
     let enabled = enabled_extensions();
     let to_hide: Vec<&str> = DOCK_EXTENSIONS
@@ -205,16 +345,23 @@ pub fn hide() {
     }
     let _ = smooth_core::store::write_atomic(&note(), records.join("\n").as_bytes());
     for uuid in to_hide {
-        ext_cmd("disable", uuid);
+        let _ = ext_cmd("disable", uuid);
     }
     if hide_top {
-        ext_cmd("enable", HIDE_PANEL_UUID);
+        enable_hide_panel();
     }
 }
 
-pub fn cover() {}
+pub fn cover() {
+    if hidden() && TOP_BAR_NEEDS_RELOAD.load(Relaxed) && hide_panel_loaded() {
+        let _ = ext_cmd("enable", HIDE_PANEL_UUID);
+        TOP_BAR_NEEDS_RELOAD.store(false, Relaxed);
+    }
+}
 
-pub fn cover_again() {}
+pub fn cover_again() {
+    cover();
+}
 
 pub fn give_back(_time: Duration) {
     restore();
@@ -222,12 +369,16 @@ pub fn give_back(_time: Duration) {
 
 pub fn restore() {
     crate::keys::restore_gnome_keys();
+    TOP_BAR_NEEDS_RELOAD.store(false, Relaxed);
     let Ok(text) = std::fs::read_to_string(note()) else { return };
     for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(uuid) = line.strip_prefix(DISABLE_PREFIX) {
-            ext_cmd("disable", uuid);
+            let _ = ext_cmd("disable", uuid);
+            if uuid == HIDE_PANEL_UUID {
+                remove_from_gsettings(uuid);
+            }
         } else {
-            ext_cmd("enable", line);
+            let _ = ext_cmd("enable", line);
         }
     }
     let _ = std::fs::remove_file(note());
@@ -507,6 +658,8 @@ mod tests {
         let gv = "['zorin-taskbar@zorinos.com', 'zorin-menu@zorinos.com']";
         assert_eq!(parse_gvariant_list(gv), vec!["zorin-taskbar@zorinos.com", "zorin-menu@zorinos.com"]);
         assert!(parse_gvariant_list("@as []").is_empty());
+        assert_eq!(format_gvariant_list(&[]), "@as []");
+        assert_eq!(format_gvariant_list(&["a".into(), "b".into()]), "['a', 'b']");
     }
 
     #[test]

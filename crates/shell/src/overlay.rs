@@ -820,7 +820,8 @@ impl Overlay {
             self.raise();
         }
         let v = self.held.as_ref().unwrap();
-        v.at((at.0 - self.m.x) as f32, (at.1 - self.m.y) as f32);
+        v.at((at.0 - self.m.x) as f32, (at.1 - self.m.y) as f32)?;
+        self.needs_present = true;
         v.lean(lean, motion.swing())
     }
     /// The button is up. What was held goes into the program below, or is gone at once.
@@ -831,10 +832,12 @@ impl Overlay {
             let _ = v.leave(motion.retreat(), time);
         }
         self.fading_drags.push((v.root, Instant::now() + time));
+        self.needs_present = true;
     }
     pub fn end_flight(&mut self) -> bool {
         let Some(v) = self.shot_flight.take() else { return false };
-            self.panels.remove(&v);
+        self.panels.remove(&v);
+        self.needs_present = true;
         true
     }
     /// The picture of a screenshot flies from the pointer into the pill. Says when it is there; `None`
@@ -856,6 +859,7 @@ impl Overlay {
         let v = smooth_compose::play::fly(&self.gfx, b, k, from, to, views::bar::SHOT_ROUND * k, f.fresh, time).ok()?;
         self.panels.add_top(&v);
         self.shot_flight = Some(v);
+        self.needs_present = true;
         Some(time)
     }
     /// Something has landed in an island: it gives way for a moment.
@@ -949,6 +953,7 @@ impl Overlay {
             self.needs_present = false;
             return;
         }
+        scene::tick_tree(&self.root, now);
         let anim = scene::has_active(&self.root, now);
         if !force && !self.needs_present && !anim {
             return;

@@ -12,6 +12,9 @@ Ported all upstream `v0.6.0` features and fixes natively to Linux (X11 / GNOME /
 - Clipboard **Clear all** and per-row **Copy / Keep / Delete** buttons, plus ephemeral login codes (never written to disk unless pinned).
 - **Claude Desktop** (`plan-usage-history.json`) support on Linux (XDG, `~/.config/Claude`, Flatpak) alongside clean **Claude Code** connect/disconnect (`claude_undo`), plus newest Codex session tracking.
 - Active Wi-Fi rescan (`nmcli --rescan yes`), background-threaded power profiles, lazy Bluetooth/disk/notification polling (`dbus-monitor` automatically stops when notifications are disabled), non-modal Settings, minimized window previews in Alt+Tab, click-cover-to-open-player, pixel-aligned scroll strips, and clean non-Windows terminology across all 16 language catalogs.
+- **Native X11 XDND v5 drag-and-drop** (`take.rs`): drag screenshots, files, or text directly out of the pill or clipboard history across all monitors into any Linux application (`text/uri-list`, `x-special/gnome-copied-files`, `image/png`, `UTF8_STRING`, with automatic `INCR` support for large images and smooth velocity-tilted drag preview).
+- **Bottom-up dock reveal/hide animation** (`play.rs`, `glass.rs`, `scene.rs`): bound each island's `Carrier` pivot to its screen-edge resting anchor (`glass.rest`), preserved normalized anchors during `pop_in`, fixed `Prop::Rotation` radians-to-degrees conversion, and added interruptible `Carrier::enter`/`leave` transitions so the dock smoothly rises from below the bottom edge.
+- **Reliable GNOME top-panel hiding** (`taskbar.rs`): upgraded `smooth-hide-panel@smooth-linux` to collapse height to 0, disable input region/struts, track `monitors-changed` and `Main.panel`, queue activation in `gsettings`, and auto-enable as soon as GNOME Shell reloads.
 
 ### Upstream 0.6.0 notes
 

@@ -7,6 +7,7 @@ use crate::scene::{KeyframeAnim, NodeContent, Prop, Visual};
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
 use smooth_shapes::Rect;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -20,27 +21,36 @@ pub struct Away {
 /// Carries an island over the screen edge and back.
 pub struct Carrier {
     pub visual: Visual,
+    /// From when on nothing of it can be seen.
+    gone: Cell<Option<Instant>>,
 }
 
 impl Carrier {
     pub fn new(_gfx: &Gfx, glass: &Glass) -> crate::Result<Carrier> {
         let visual = Visual::new();
         visual.add_top(&glass.root);
-        Ok(Carrier { visual })
+        glass.rest(&visual)?;
+        Ok(Carrier { visual, gone: Cell::new(None) })
     }
     pub fn stow(&self) -> crate::Result<()> {
+        self.gone.set(Some(Instant::now()));
         self.visual.set_opacity(0.0);
         self.visual.set_visible(false);
         Ok(())
     }
+    /// Come from there to where it belongs. If it has not quite left yet, it smoothly turns around.
     pub fn enter(&self, from: Away, on: Option<Spring>, after: Duration, time: Duration) -> crate::Result<()> {
+        let hidden = self.gone.take().is_some_and(|t| Instant::now() >= t);
+        let start = |v| hidden.then_some(v);
+        let after = if hidden { after } else { Duration::ZERO };
         self.visual.set_visible(true);
-        go(&self.visual, Prop::OffsetX, Some(from.x), 0.0, on, after)?;
-        go(&self.visual, Prop::OffsetY, Some(from.y), 0.0, on, after)?;
-        scale(&self.visual, Some(from.scale), 1.0, on, after)?;
-        fade(&self.visual, Some(0.0), 1.0, time, after)
+        go(&self.visual, Prop::OffsetX, start(from.x), 0.0, on, after)?;
+        go(&self.visual, Prop::OffsetY, start(from.y), 0.0, on, after)?;
+        scale(&self.visual, start(from.scale), 1.0, on, after)?;
+        fade(&self.visual, start(0.0), 1.0, time, after)
     }
     pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration) -> crate::Result<()> {
+        self.gone.set(Some(Instant::now() + after + time));
         go(&self.visual, Prop::OffsetX, None, to.x, on, after)?;
         go(&self.visual, Prop::OffsetY, None, to.y, on, after)?;
         scale(&self.visual, None, to.scale, on, after)?;
@@ -189,6 +199,10 @@ impl Touch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glass::{Glass, Shape};
+    use crate::scene;
+    use smooth_shapes::rect;
+
     #[test]
     fn dip_springs_back_to_zero() {
         let v = Visual::new();
@@ -197,5 +211,52 @@ mod tests {
         let t_later = Instant::now() + Duration::from_secs(2);
         let y = v.0.borrow().y.value(t_later);
         assert!(y.abs() < 0.05, "expected icon OffsetY to return to 0.0 after dip, got {y}");
+    }
+
+    #[test]
+    fn carrier_emerges_from_below_bottom_edge_not_top_left() {
+        let gfx = Gfx::new().expect("gfx");
+        let glass = Glass::new(&gfx, (1920.0, 1080.0)).expect("glass");
+        glass.set_anchor(0.5, 1.0).expect("anchor");
+        glass.move_to(Shape { rect: rect(800.0, 1020.0, 240.0, 46.0), radius: 23.0 }, None).expect("move");
+        glass.show().expect("show");
+
+        let carrier = Carrier::new(&gfx, &glass).expect("carrier");
+        assert_eq!(carrier.visual.0.borrow().center, Some((920.0, 1066.0)));
+
+        carrier.stow().expect("stow");
+        carrier
+            .enter(Away { x: 0.0, y: 76.0, scale: 0.35 }, Some(Spring::new(25.0, 0.65)), Duration::ZERO, Duration::from_millis(80))
+            .expect("enter");
+
+        // Early in the emerge animation, the island must still be near/below the bottom edge,
+        // NEVER pulled upward toward the top-left origin (0, 0).
+        let t_early = Instant::now() + Duration::from_millis(12);
+        let bounds_early = scene::visible_bounds(&carrier.visual, 1920, 1200, t_early).expect("early bounds");
+        let t_rest = Instant::now() + Duration::from_secs(2);
+        let bounds_rest = scene::visible_bounds(&carrier.visual, 1920, 1200, t_rest).expect("rest bounds");
+
+        assert!(
+            bounds_early.1 > bounds_rest.1,
+            "dock must rise from below resting position: early top={} rest top={}",
+            bounds_early.1,
+            bounds_rest.1
+        );
+        assert!(
+            bounds_early.0 >= 750 && bounds_early.0 <= 960,
+            "dock must stay horizontally near its resting x, got early x={}",
+            bounds_early.0
+        );
+    }
+
+    #[test]
+    fn glass_pop_in_preserves_normalized_anchor() {
+        let gfx = Gfx::new().expect("gfx");
+        let glass = Glass::new(&gfx, (1920.0, 1080.0)).expect("glass");
+        glass.set_anchor(0.5, 1.0).expect("anchor");
+        glass.move_to(Shape { rect: rect(800.0, 700.0, 320.0, 300.0), radius: 22.0 }, None).expect("move");
+        glass.pop_in((960.0, 1000.0), Duration::from_millis(140)).expect("pop_in");
+        assert_eq!(glass.anchor(), (0.5, 1.0));
+        assert_eq!(glass.root.0.borrow().center, Some((160.0, 300.0)));
     }
 }
