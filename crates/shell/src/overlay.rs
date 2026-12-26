@@ -992,8 +992,7 @@ impl Overlay {
         }
         if self.side == Side::Gone && self.hide_at.is_none() {
             if let Some((ox, oy, ow, oh)) = self.prev_bounds.take() {
-                let zeros = vec![0u8; (ow * oh * 4) as usize];
-                win::present_rect(self.show, ox, oy, ow, oh, &zeros);
+                win::clear_rect(self.show, ox, oy, ow, oh);
             }
             self.needs_present = false;
             return;
@@ -1005,19 +1004,22 @@ impl Overlay {
         }
         let sw = self.m.w as u32;
         let sh = self.m.h as u32;
-        let items: Vec<(isize, Rect, f32)> = self.thumbs.items().to_vec();
-        let mut live_thumbs: Vec<(Rect, f32, Rc<Bitmap>)> = Vec::with_capacity(items.len());
+        let mut live_thumbs: Vec<(Rect, f32, Rc<Bitmap>)> = Vec::new();
         let mut cur = scene::visible_bounds(&self.root, sw, sh, now);
-        for (src, r, rad) in items {
-            if let Some(bmp) = self.thumbs.capture(src, r.w.max(1.0) as u32, r.h.max(1.0) as u32) {
-                let tx0 = (r.x.floor() as i32).max(0);
-                let ty0 = (r.y.floor() as i32).max(0);
-                let tx1 = (r.right().ceil() as i32).min(sw as i32);
-                let ty1 = (r.bottom().ceil() as i32).min(sh as i32);
-                if tx1 > tx0 && ty1 > ty0 {
-                    cur = union_region(cur, Some((tx0, ty0, (tx1 - tx0) as u32, (ty1 - ty0) as u32)));
+        if !self.thumbs.items().is_empty() {
+            let items: Vec<(isize, Rect, f32)> = self.thumbs.items().to_vec();
+            live_thumbs.reserve(items.len());
+            for (src, r, rad) in items {
+                if let Some(bmp) = self.thumbs.capture(src, r.w.max(1.0) as u32, r.h.max(1.0) as u32) {
+                    let tx0 = (r.x.floor() as i32).max(0);
+                    let ty0 = (r.y.floor() as i32).max(0);
+                    let tx1 = (r.right().ceil() as i32).min(sw as i32);
+                    let ty1 = (r.bottom().ceil() as i32).min(sh as i32);
+                    if tx1 > tx0 && ty1 > ty0 {
+                        cur = union_region(cur, Some((tx0, ty0, (tx1 - tx0) as u32, (ty1 - ty0) as u32)));
+                    }
+                    live_thumbs.push((r, rad, bmp));
                 }
-                live_thumbs.push((r, rad, bmp));
             }
         }
         let bg = match self.backdrop_mode {
@@ -1027,7 +1029,8 @@ impl Overlay {
         };
         let dirty = union_region(cur, self.prev_bounds);
         if let Some((dx, dy, dw, dh)) = dirty {
-            let bgra = scene::composite_region_bgra(
+            let show = self.show;
+            scene::composite_region_rgba_with(
                 &self.root,
                 sw,
                 sh,
@@ -1035,8 +1038,8 @@ impl Overlay {
                 bg,
                 &live_thumbs,
                 now,
+                |rgba| win::present_rect_rgba(show, dx, dy, dw, dh, rgba),
             );
-            win::present_rect(self.show, dx, dy, dw, dh, &bgra);
         }
         self.prev_bounds = cur;
         self.needs_present = false;

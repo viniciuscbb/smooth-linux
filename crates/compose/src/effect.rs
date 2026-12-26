@@ -1,9 +1,166 @@
 //! Fast pixel effects on premultiplied RGBA / BGRA buffers (box blur approximation to Gaussian).
+use std::cell::RefCell;
 
 /// Convert premultiplied BGRA bytes to premultiplied RGBA in place (or copy).
 pub fn swap_rb(buf: &mut [u8]) {
     for px in buf.chunks_exact_mut(4) {
         px.swap(0, 2);
+    }
+}
+
+/// Convert premultiplied RGBA8 pixels directly into premultiplied BGRA8 in one streaming pass.
+#[inline]
+pub fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+    let n = src.len().min(dst.len()) & !3;
+    for (s, d) in src[..n].chunks_exact(4).zip(dst[..n].chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+}
+
+thread_local! {
+    static SHADOW_A: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SHADOW_B: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SHADOW_XLUT: RefCell<Vec<(usize, usize, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Fast single-channel Gaussian-approximated drop-shadow blur operating only on the alpha channel
+/// of a pure-black premultiplied RGBA8 buffer (`R = G = B = 0`). Uses 4× downsampling for large
+/// panels and pooled scratch buffers so cold glass bakes stay sub-millisecond with zero heap churn.
+pub fn blur_shadow_alpha_inplace(data: &mut [u8], pw: usize, ph: usize, sigma: f32) {
+    if pw == 0 || ph == 0 || data.len() < pw * ph * 4 || sigma <= 0.4 {
+        return;
+    }
+    let ds = if pw >= 96 && ph >= 96 && sigma >= 5.0 {
+        4usize
+    } else if pw >= 32 && ph >= 32 && sigma >= 3.0 {
+        2usize
+    } else {
+        1usize
+    };
+    let dw = pw.div_ceil(ds).max(1);
+    let dh = ph.div_ceil(ds).max(1);
+    let count = dw * dh;
+    let boxes = boxes_for_gauss(sigma / ds as f32, 3);
+
+    SHADOW_A.with_borrow_mut(|buf_a| {
+        SHADOW_B.with_borrow_mut(|buf_b| {
+            if buf_a.len() < count {
+                buf_a.resize(count, 0);
+            }
+            if buf_b.len() < count {
+                buf_b.resize(count, 0);
+            }
+            let a = &mut buf_a[..count];
+            let b = &mut buf_b[..count];
+
+            if ds == 1 {
+                for (i, dst) in a.iter_mut().enumerate() {
+                    *dst = data[i * 4 + 3];
+                }
+            } else {
+                let shift = if ds == 4 { 4u32 } else { 2u32 };
+                let round = 1u32 << (shift - 1);
+                for y in 0..dh {
+                    let sy_base = y * ds;
+                    for x in 0..dw {
+                        let sx_base = x * ds;
+                        let mut acc = 0u32;
+                        for dy in 0..ds {
+                            let iy = (sy_base + dy).min(ph - 1);
+                            let row = iy * pw;
+                            for dx in 0..ds {
+                                let ix = (sx_base + dx).min(pw - 1);
+                                acc += data[(row + ix) * 4 + 3] as u32;
+                            }
+                        }
+                        a[y * dw + x] = ((acc + round) >> shift) as u8;
+                    }
+                }
+            }
+
+            for r in boxes {
+                if r == 0 {
+                    continue;
+                }
+                box_blur_1ch_h(a, b, dw, dh, r);
+                box_blur_1ch_v(b, a, dw, dh, r);
+            }
+
+            if ds == 1 {
+                for (i, &alpha) in a.iter().enumerate() {
+                    data[i * 4 + 3] = alpha;
+                }
+            } else {
+                let inv_ds = 1.0 / ds as f32;
+                let max_x = (dw - 1) as f32;
+                let max_y = (dh - 1) as f32;
+                SHADOW_XLUT.with_borrow_mut(|xlut| {
+                    xlut.clear();
+                    xlut.reserve(pw);
+                    for x in 0..pw {
+                        let fx = (x as f32 + 0.5) * inv_ds - 0.5;
+                        let ix0 = fx.floor().clamp(0.0, max_x) as usize;
+                        let ix1 = (ix0 + 1).min(dw - 1);
+                        let wx = ((fx - ix0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+                        xlut.push((ix0, ix1, wx));
+                    }
+                    for y in 0..ph {
+                        let fy = (y as f32 + 0.5) * inv_ds - 0.5;
+                        let iy0 = fy.floor().clamp(0.0, max_y) as usize;
+                        let iy1 = (iy0 + 1).min(dh - 1);
+                        let wy = ((fy - iy0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+                        let inv_wy = 256 - wy;
+                        let row0 = &a[iy0 * dw..(iy0 + 1) * dw];
+                        let row1 = &a[iy1 * dw..(iy1 + 1) * dw];
+                        let dst_row = &mut data[y * pw * 4..(y + 1) * pw * 4];
+                        for (x, &(ix0, ix1, wx)) in xlut.iter().enumerate() {
+                            let inv_wx = 256 - wx;
+                            let top = row0[ix0] as u32 * inv_wx + row0[ix1] as u32 * wx;
+                            let bot = row1[ix0] as u32 * inv_wx + row1[ix1] as u32 * wx;
+                            dst_row[x * 4 + 3] = ((top * inv_wy + bot * wy + 32768) >> 16) as u8;
+                        }
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn box_blur_1ch_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let mult = ((1u64 << 24) / (2 * r + 1) as u64) as u64;
+    let w_max = w as isize - 1;
+    for y in 0..h {
+        let row = y * w;
+        let mut acc = 0u32;
+        for dx in -(r as isize)..=(r as isize) {
+            acc += src[row + dx.clamp(0, w_max) as usize] as u32;
+        }
+        for x in 0..w {
+            dst[row + x] = ((acc as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+            let x_out = (x as isize - r as isize).max(0) as usize;
+            let x_in = (x + r + 1).min(w - 1);
+            acc = acc + src[row + x_in] as u32 - src[row + x_out] as u32;
+        }
+    }
+}
+
+fn box_blur_1ch_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let mult = ((1u64 << 24) / (2 * r + 1) as u64) as u64;
+    let h_max = h as isize - 1;
+    for x in 0..w {
+        let mut acc = 0u32;
+        for dy in -(r as isize)..=(r as isize) {
+            acc += src[dy.clamp(0, h_max) as usize * w + x] as u32;
+        }
+        for y in 0..h {
+            dst[y * w + x] = ((acc as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+            let y_out = (y as isize - r as isize).max(0) as usize;
+            let y_in = (y + r + 1).min(h - 1);
+            acc = acc + src[y_in * w + x] as u32 - src[y_out * w + x] as u32;
+        }
     }
 }
 

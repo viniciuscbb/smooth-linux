@@ -228,8 +228,9 @@ struct XState {
     altgr_mask: u16,
     dead: Option<u32>,
     has_shm: bool,
-    shm_slots: [ShmSlot; 2],
+    shm_slots: [ShmSlot; 4],
     shm_idx: usize,
+    fallback_buf: Vec<u8>,
 }
 
 fn load_keymap(conn: &RustConnection) -> (Vec<u32>, u8, usize, u16, u16) {
@@ -353,8 +354,9 @@ fn xstate() -> &'static Mutex<Option<XState>> {
             altgr_mask,
             dead: None,
             has_shm,
-            shm_slots: [ShmSlot::empty(), ShmSlot::empty()],
+            shm_slots: [ShmSlot::empty(), ShmSlot::empty(), ShmSlot::empty(), ShmSlot::empty()],
             shm_idx: 0,
+            fallback_buf: Vec::new(),
         }))
     })
 }
@@ -363,7 +365,7 @@ fn sock_path() -> PathBuf {
     smooth_platform::util::data_dir().join("smooth.sock")
 }
 
-pub fn push(e: Ev) {
+fn push_local(e: Ev) {
     if let Ok(mut q) = queue().lock() {
         if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
             if a == b {
@@ -372,6 +374,10 @@ pub fn push(e: Ev) {
         }
         q.push_back(e);
     }
+}
+
+pub fn push(e: Ev) {
+    push_local(e);
     wake();
 }
 
@@ -479,6 +485,146 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
     Ok((wid as isize, wid as isize))
 }
 
+fn present_chunked_bgra(xs: &XState, wid: u32, gc: u32, x: i32, y: i32, w: u32, h: u32, bgra: &[u8]) {
+    let row_bytes = (w * 4) as usize;
+    // Keep each PutImage well below the X11 max request size (~256 KB safe chunk).
+    let max_rows = (200_000 / row_bytes.max(1)).max(1) as u32;
+    let mut row_y = 0u32;
+    while row_y < h {
+        let chunk_h = max_rows.min(h - row_y);
+        let start = (row_y as usize) * row_bytes;
+        let end = ((row_y + chunk_h) as usize) * row_bytes;
+        let _ = xs.conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            wid,
+            gc,
+            w as u16,
+            chunk_h as u16,
+            x as i16,
+            (y + row_y as i32) as i16,
+            0,
+            xs.depth32,
+            &bgra[start..end],
+        );
+        row_y += chunk_h;
+    }
+    let _ = xs.conn.flush();
+}
+
+/// Blit premultiplied **RGBA** framebuffer pixels onto a sub-rectangle `(x, y, w, h)` of an X11
+/// 32-bit window, streaming RGBA→BGRA directly into a 4-slot MIT-SHM ring buffer with zero copies.
+pub fn present_rect_rgba(win: isize, x: i32, y: i32, w: u32, h: u32, rgba: &[u8]) {
+    let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if win == 0 || w == 0 || h == 0 || bytes == 0 || rgba.len() < bytes {
+        return;
+    }
+    let Ok(mut guard) = xstate().lock() else { return };
+    let Some(xs) = guard.as_mut() else { return };
+    let wid = win as u32;
+    let Some(&gc) = xs.gc_map.get(&wid) else { return };
+    if xs.has_shm {
+        let idx = xs.shm_idx;
+        xs.shm_idx = (xs.shm_idx + 1) & 3;
+        let slot = &mut xs.shm_slots[idx];
+        if slot.ensure(&xs.conn, bytes) {
+            if slot.last_used.is_some_and(|t| t.elapsed() < Duration::from_millis(4)) {
+                let _ = xs.conn.sync();
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(slot.ptr, bytes) };
+            smooth_compose::effect::copy_rgba_to_bgra(&rgba[..bytes], dst);
+            if shm::put_image(
+                &xs.conn,
+                wid,
+                gc,
+                w as u16,
+                h as u16,
+                0,
+                0,
+                w as u16,
+                h as u16,
+                x as i16,
+                y as i16,
+                xs.depth32,
+                u8::from(ImageFormat::Z_PIXMAP),
+                false,
+                slot.seg,
+                0,
+            )
+            .is_ok()
+            {
+                slot.last_used = Some(Instant::now());
+                let _ = xs.conn.flush();
+                return;
+            }
+        }
+        xs.has_shm = false;
+    }
+    if xs.fallback_buf.len() < bytes {
+        xs.fallback_buf.resize(bytes, 0);
+    }
+    smooth_compose::effect::copy_rgba_to_bgra(&rgba[..bytes], &mut xs.fallback_buf[..bytes]);
+    let buf = std::mem::take(&mut xs.fallback_buf);
+    present_chunked_bgra(xs, wid, gc, x, y, w, h, &buf[..bytes]);
+    xs.fallback_buf = buf;
+}
+
+/// Clear a sub-rectangle `(x, y, w, h)` of an X11 32-bit window to transparent without allocating.
+pub fn clear_rect(win: isize, x: i32, y: i32, w: u32, h: u32) {
+    let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if win == 0 || w == 0 || h == 0 || bytes == 0 {
+        return;
+    }
+    let Ok(mut guard) = xstate().lock() else { return };
+    let Some(xs) = guard.as_mut() else { return };
+    let wid = win as u32;
+    let Some(&gc) = xs.gc_map.get(&wid) else { return };
+    if xs.has_shm {
+        let idx = xs.shm_idx;
+        xs.shm_idx = (xs.shm_idx + 1) & 3;
+        let slot = &mut xs.shm_slots[idx];
+        if slot.ensure(&xs.conn, bytes) {
+            if slot.last_used.is_some_and(|t| t.elapsed() < Duration::from_millis(4)) {
+                let _ = xs.conn.sync();
+            }
+            unsafe {
+                std::ptr::write_bytes(slot.ptr, 0, bytes);
+            }
+            if shm::put_image(
+                &xs.conn,
+                wid,
+                gc,
+                w as u16,
+                h as u16,
+                0,
+                0,
+                w as u16,
+                h as u16,
+                x as i16,
+                y as i16,
+                xs.depth32,
+                u8::from(ImageFormat::Z_PIXMAP),
+                false,
+                slot.seg,
+                0,
+            )
+            .is_ok()
+            {
+                slot.last_used = Some(Instant::now());
+                let _ = xs.conn.flush();
+                return;
+            }
+        }
+        xs.has_shm = false;
+    }
+    if xs.fallback_buf.len() < bytes {
+        xs.fallback_buf.resize(bytes, 0);
+    }
+    xs.fallback_buf[..bytes].fill(0);
+    let buf = std::mem::take(&mut xs.fallback_buf);
+    present_chunked_bgra(xs, wid, gc, x, y, w, h, &buf[..bytes]);
+    xs.fallback_buf = buf;
+}
+
 /// Blit premultiplied BGRA framebuffer pixels onto a sub-rectangle `(x, y, w, h)` of an X11 32-bit window.
 /// Uses zero-copy MIT-SHM when supported by the X server, falling back transparently to chunked `PutImage`.
 pub fn present_rect(win: isize, x: i32, y: i32, w: u32, h: u32, bgra: &[u8]) {
@@ -492,10 +638,10 @@ pub fn present_rect(win: isize, x: i32, y: i32, w: u32, h: u32, bgra: &[u8]) {
     if xs.has_shm {
         let bytes = (w as usize) * (h as usize) * 4;
         let idx = xs.shm_idx;
-        xs.shm_idx ^= 1;
+        xs.shm_idx = (xs.shm_idx + 1) & 3;
         let slot = &mut xs.shm_slots[idx];
         if slot.ensure(&xs.conn, bytes) {
-            if slot.last_used.is_some_and(|t| t.elapsed() < Duration::from_millis(8)) {
+            if slot.last_used.is_some_and(|t| t.elapsed() < Duration::from_millis(4)) {
                 let _ = xs.conn.sync();
             }
             unsafe {
@@ -528,29 +674,7 @@ pub fn present_rect(win: isize, x: i32, y: i32, w: u32, h: u32, bgra: &[u8]) {
         }
         xs.has_shm = false;
     }
-    let row_bytes = (w * 4) as usize;
-    // Keep each PutImage well below the X11 max request size (~256 KB safe chunk).
-    let max_rows = (200_000 / row_bytes.max(1)).max(1) as u32;
-    let mut row_y = 0u32;
-    while row_y < h {
-        let chunk_h = max_rows.min(h - row_y);
-        let start = (row_y as usize) * row_bytes;
-        let end = ((row_y + chunk_h) as usize) * row_bytes;
-        let _ = xs.conn.put_image(
-            ImageFormat::Z_PIXMAP,
-            wid,
-            gc,
-            w as u16,
-            chunk_h as u16,
-            x as i16,
-            (y + row_y as i32) as i16,
-            0,
-            xs.depth32,
-            &bgra[start..end],
-        );
-        row_y += chunk_h;
-    }
-    let _ = xs.conn.flush();
+    present_chunked_bgra(xs, wid, gc, x, y, w, h, bgra);
 }
 
 /// Blit premultiplied BGRA framebuffer pixels onto an X11 32-bit window in safe chunks.
@@ -794,8 +918,8 @@ fn compose_dead(dead: u32, ch: char) -> Option<char> {
     }
 }
 
-/// Poll X11 events + wakeup pipe, sleeping cleanly up to `timeout_ms` when idle.
-pub fn wait_events(timeout_ms: i32) {
+/// Poll X11 events + wakeup pipe with nanosecond precision, sleeping cleanly up to `timeout` when idle.
+pub fn wait_events_dur(timeout: Duration) {
     let (rfd, _) = wake_pipe();
     let xfd = xstate().lock().ok().and_then(|g| g.as_ref().map(|xs| xs.conn.stream().as_raw_fd())).unwrap_or(-1);
     let mut fds = [
@@ -803,11 +927,21 @@ pub fn wait_events(timeout_ms: i32) {
         libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
     ];
     let nfds = if xfd >= 0 { 2 } else { 1 };
+    let clamped = timeout.min(Duration::from_secs(60));
+    let ts = libc::timespec {
+        tv_sec: clamped.as_secs() as libc::time_t,
+        tv_nsec: clamped.subsec_nanos() as libc::c_long,
+    };
     unsafe {
-        libc::poll(fds.as_mut_ptr(), nfds, timeout_ms.max(0));
+        libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null());
     }
     drain_wake();
     pump_x11();
+}
+
+/// Poll X11 events + wakeup pipe, sleeping cleanly up to `timeout_ms` when idle.
+pub fn wait_events(timeout_ms: i32) {
+    wait_events_dur(Duration::from_millis(timeout_ms.max(0) as u64));
 }
 
 pub fn pump_x11() {
@@ -817,32 +951,32 @@ pub fn pump_x11() {
         match ev {
             x11rb::protocol::Event::MotionNotify(m) => {
                 MODS.set(m.state.bits());
-                push(Ev::Move(m.event as isize, m.event_x as i32, m.event_y as i32));
+                push_local(Ev::Move(m.event as isize, m.event_x as i32, m.event_y as i32));
             }
             x11rb::protocol::Event::EnterNotify(e) => {
                 MODS.set(e.state.bits());
-                push(Ev::Move(e.event as isize, e.event_x as i32, e.event_y as i32));
+                push_local(Ev::Move(e.event as isize, e.event_x as i32, e.event_y as i32));
             }
             x11rb::protocol::Event::LeaveNotify(l) => {
-                push(Ev::Leave(l.event as isize));
+                push_local(Ev::Leave(l.event as isize));
             }
             x11rb::protocol::Event::ButtonPress(b) => {
                 MODS.set(b.state.bits());
                 match b.detail {
-                    1 => push(Ev::Press(b.event as isize, Button::Left, b.event_x as i32, b.event_y as i32)),
-                    2 => push(Ev::Press(b.event as isize, Button::Middle, b.event_x as i32, b.event_y as i32)),
-                    3 => push(Ev::Press(b.event as isize, Button::Right, b.event_x as i32, b.event_y as i32)),
-                    4 => push(Ev::Wheel(b.event as isize, 120, b.event_x as i32, b.event_y as i32)),
-                    5 => push(Ev::Wheel(b.event as isize, -120, b.event_x as i32, b.event_y as i32)),
+                    1 => push_local(Ev::Press(b.event as isize, Button::Left, b.event_x as i32, b.event_y as i32)),
+                    2 => push_local(Ev::Press(b.event as isize, Button::Middle, b.event_x as i32, b.event_y as i32)),
+                    3 => push_local(Ev::Press(b.event as isize, Button::Right, b.event_x as i32, b.event_y as i32)),
+                    4 => push_local(Ev::Wheel(b.event as isize, 120, b.event_x as i32, b.event_y as i32)),
+                    5 => push_local(Ev::Wheel(b.event as isize, -120, b.event_x as i32, b.event_y as i32)),
                     _ => {}
                 }
             }
             x11rb::protocol::Event::ButtonRelease(b) => {
                 MODS.set(b.state.bits());
                 match b.detail {
-                    1 => push(Ev::Release(b.event as isize, Button::Left, b.event_x as i32, b.event_y as i32)),
-                    2 => push(Ev::Release(b.event as isize, Button::Middle, b.event_x as i32, b.event_y as i32)),
-                    3 => push(Ev::Release(b.event as isize, Button::Right, b.event_x as i32, b.event_y as i32)),
+                    1 => push_local(Ev::Release(b.event as isize, Button::Left, b.event_x as i32, b.event_y as i32)),
+                    2 => push_local(Ev::Release(b.event as isize, Button::Middle, b.event_x as i32, b.event_y as i32)),
+                    3 => push_local(Ev::Release(b.event as isize, Button::Right, b.event_x as i32, b.event_y as i32)),
                     _ => {}
                 }
             }
@@ -860,7 +994,7 @@ pub fn pump_x11() {
                     if xs.dead == Some(sym) {
                         xs.dead = None;
                         if let Some(ch) = dead_spacing_char(sym) {
-                            push(Ev::Char(ch));
+                            push_local(Ev::Char(ch));
                         }
                     } else {
                         xs.dead = Some(sym);
@@ -870,23 +1004,23 @@ pub fn pump_x11() {
                 if let Some(ch) = keysym_to_char(sym) {
                     if let Some(d) = xs.dead.take() {
                         if let Some(composed) = compose_dead(d, ch) {
-                            push(Ev::Char(composed));
+                            push_local(Ev::Char(composed));
                         } else {
                             if let Some(accent) = dead_spacing_char(d) {
-                                push(Ev::Char(accent));
+                                push_local(Ev::Char(accent));
                             }
-                            push(Ev::Char(ch));
+                            push_local(Ev::Char(ch));
                         }
                         continue;
                     }
                     if let Some(vk) = keysym_to_vk(sym) {
-                        push(Ev::Key(vk));
+                        push_local(Ev::Key(vk));
                     }
-                    push(Ev::Char(ch));
+                    push_local(Ev::Char(ch));
                 } else {
                     xs.dead = None;
                     if let Some(vk) = keysym_to_vk(sym) {
-                        push(Ev::Key(vk));
+                        push_local(Ev::Key(vk));
                     }
                 }
             }
@@ -898,12 +1032,12 @@ pub fn pump_x11() {
                 xs.numlock_mask = numlock_mask;
                 xs.altgr_mask = altgr_mask;
             }
-            x11rb::protocol::Event::FocusIn(f) => push(Ev::Active(f.event as isize, true)),
+            x11rb::protocol::Event::FocusIn(f) => push_local(Ev::Active(f.event as isize, true)),
             x11rb::protocol::Event::FocusOut(f) => {
                 xs.dead = None;
-                push(Ev::Active(f.event as isize, false));
+                push_local(Ev::Active(f.event as isize, false));
             }
-            x11rb::protocol::Event::XfixesSelectionNotify(_) => push(Ev::Clipboard),
+            x11rb::protocol::Event::XfixesSelectionNotify(_) => push_local(Ev::Clipboard),
             _ => {}
         }
     }

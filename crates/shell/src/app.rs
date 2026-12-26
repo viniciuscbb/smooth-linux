@@ -233,6 +233,8 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Target frame interval derived from the active display's refresh rate (60–120 Hz).
+    frame_budget: Duration,
     quit: bool,
 }
 
@@ -331,6 +333,7 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            frame_budget: Duration::from_nanos(1_000_000_000 / util::refresh_hz().clamp(60, 120) as u64),
             quit: false,
         };
         a.tidy();
@@ -387,8 +390,7 @@ impl App {
 
     pub fn main_loop(&mut self) {
         let mut first = true;
-        let frame_budget = Duration::from_millis(16);
-        let mut last_present = Instant::now() - Duration::from_secs(1);
+        let mut next_frame = Instant::now();
         while !self.quit {
             let had_dirty = self.dirty != 0;
             let mut next = self.settle();
@@ -401,25 +403,33 @@ impl App {
             let animating = self.screens.iter().any(|o| o.animating(now));
             let any_want_present = first || animating || self.screens.iter().any(|o| o.needs_present());
             if any_want_present {
-                if first || now.duration_since(last_present) >= frame_budget {
+                let frame_budget = self.frame_budget;
+                if first || now >= next_frame {
                     for o in &mut self.screens {
                         o.present(now, first);
                     }
-                    last_present = now;
                     first = false;
-                    if animating {
-                        let frame = now + frame_budget;
-                        next = Some(next.map_or(frame, |n| n.min(frame)));
+                    let after_present = Instant::now();
+                    // Phase-lock to steady cadence; snap forward only if idle or >2 frames behind.
+                    next_frame += frame_budget;
+                    if next_frame <= after_present || next_frame > after_present + frame_budget * 2 {
+                        next_frame = after_present + frame_budget;
+                    }
+                    if self.screens.iter().any(|o| o.animating(after_present)) {
+                        next = Some(next.map_or(next_frame, |n| n.min(next_frame)));
                     }
                 } else {
-                    let frame = last_present + frame_budget;
-                    next = Some(next.map_or(frame, |n| n.min(frame)));
+                    next = Some(next.map_or(next_frame, |n| n.min(next_frame)));
                 }
+            } else {
+                // Idle: wake immediately on the next input/animation with 0ms first-frame latency.
+                next_frame = now;
             }
-            let due = next.is_some_and(|t| t <= Instant::now());
+            let now_wait = Instant::now();
+            let due = next.is_some_and(|t| t <= now_wait);
             if !due {
-                let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32 + 1);
-                win::wait_events(ms);
+                let dur = next.map_or(Duration::from_secs(60), |t| t.saturating_duration_since(now_wait).min(Duration::from_secs(60)));
+                win::wait_events_dur(dur);
             } else {
                 win::pump_x11();
             }
@@ -1276,6 +1286,12 @@ impl App {
         if !self.live_glass() || !self.visible || self.game {
             return;
         }
+        // Defer background live-backdrop refreshes while spring/keyframe animations are in flight
+        // so GlassCache stays hot and frames stay locked at the display refresh rate.
+        if !force && self.screens.iter().any(|o| o.animating(Instant::now())) {
+            self.after(Tick::Backdrop, 120);
+            return;
+        }
         let screens: Vec<_> = self
             .screens
             .iter()
@@ -1317,6 +1333,7 @@ impl App {
         }
     }
     fn build(&mut self) -> Result<()> {
+        self.frame_budget = Duration::from_nanos(1_000_000_000 / util::refresh_hz().clamp(60, 120) as u64);
         self.screens.clear();
         for m in self.monitors() {
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);

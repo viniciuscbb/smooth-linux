@@ -323,6 +323,41 @@ pub fn monitors() -> Vec<Monitor> {
     result
 }
 
+/// Active display refresh rate in Hz (from XRandR), clamped to `60..=120` Hz so animations
+/// match high-refresh monitors without excessive software CPU usage.
+pub fn refresh_hz() -> u32 {
+    with_x_util(|conn, _, root| {
+        let res = randr::get_screen_resources_current(conn, root).ok()?.reply().ok()?;
+        let mut best_hz = 0u32;
+        for &output in &res.outputs {
+            let Ok(info) = randr::get_output_info(conn, output, res.config_timestamp).ok()?.reply() else { continue };
+            if info.crtc == 0 || info.connection != randr::Connection::CONNECTED {
+                continue;
+            }
+            let Ok(crtc) = randr::get_crtc_info(conn, info.crtc, res.config_timestamp).ok()?.reply() else { continue };
+            if let Some(mode) = res.modes.iter().find(|m| m.id == crtc.mode) {
+                let denom = (mode.htotal as u64) * (mode.vtotal as u64);
+                if denom > 0 && mode.dot_clock > 0 {
+                    let mut hz = (mode.dot_clock as f64) / (denom as f64);
+                    if mode.mode_flags.contains(randr::ModeFlag::INTERLACE) {
+                        hz *= 2.0;
+                    }
+                    if mode.mode_flags.contains(randr::ModeFlag::DOUBLE_SCAN) {
+                        hz *= 0.5;
+                    }
+                    let rounded = hz.round() as u32;
+                    if (30..=360).contains(&rounded) {
+                        best_hz = best_hz.max(rounded);
+                    }
+                }
+            }
+        }
+        (best_hz > 0).then_some(best_hz)
+    })
+    .unwrap_or(60)
+    .clamp(60, 120)
+}
+
 pub fn cursor() -> (i32, i32) {
     with_x_util(|conn, _, root| {
         let q = xproto::query_pointer(conn, root).ok()?.reply().ok()?;

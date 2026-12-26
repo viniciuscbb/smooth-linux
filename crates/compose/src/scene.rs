@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    FillRule, FilterQuality, GradientStop, Paint, PathBuilder, Pixmap, PixmapPaint, Point,
+    FillRule, FilterQuality, GradientStop, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Point,
     RadialGradient, SpreadMode, Stroke, Transform,
 };
 
@@ -132,6 +132,22 @@ struct GlassCacheKey {
     shadow_r: u16,
 }
 
+impl GlassCacheKey {
+    /// Same geometry, material, tint, rim, shadow, and backdrop texture (ignoring screen offset).
+    fn same_surface(&self, other: &Self) -> bool {
+        self.w == other.w
+            && self.h == other.h
+            && self.rad_10 == other.rad_10
+            && self.solid == other.solid
+            && self.wall_id == other.wall_id
+            && self.tint_top == other.tint_top
+            && self.tint_bot == other.tint_bot
+            && self.rim == other.rim
+            && self.shadow_a == other.shadow_a
+            && self.shadow_r == other.shadow_r
+    }
+}
+
 struct GlassCache {
     key: GlassCacheKey,
     pad: i32,
@@ -145,32 +161,6 @@ fn q_col(c: Color) -> [u8; 4] {
         (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
         (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
     ]
-}
-
-thread_local! {
-    static MASK_CACHE: RefCell<Vec<((u32, u32, u32), Rc<tiny_skia::Mask>)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn cached_rounded_mask(w: u32, h: u32, rad: f32) -> Option<Rc<tiny_skia::Mask>> {
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let key = (w, h, (rad.max(0.0) * 10.0).round() as u32);
-    if let Some(hit) = MASK_CACHE.with_borrow(|cache| cache.iter().find(|(k, _)| *k == key).map(|(_, m)| Rc::clone(m))) {
-        return Some(hit);
-    }
-    let mut mask = tiny_skia::Mask::new(w, h)?;
-    if let Some(path) = icons::rounded_rect(0.0, 0.0, w as f32, h as f32, rad.max(0.0)) {
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-    }
-    let rc = Rc::new(mask);
-    MASK_CACHE.with_borrow_mut(|cache| {
-        if cache.len() >= 32 {
-            cache.remove(0);
-        }
-        cache.push((key, Rc::clone(&rc)));
-    });
-    Some(rc)
 }
 
 #[derive(Clone, Copy)]
@@ -475,7 +465,7 @@ struct RenderCtx {
 }
 
 /// Multiply premultiplied RGBA pixels of `pm` in place by `mask` alpha (same dimensions).
-fn apply_mask_inplace(pm: &mut Pixmap, mask: &tiny_skia::Mask) {
+fn apply_mask_inplace(pm: &mut PixmapMut<'_>, mask: &tiny_skia::Mask) {
     debug_assert_eq!(pm.width(), mask.width());
     debug_assert_eq!(pm.height(), mask.height());
     let data = pm.data_mut();
@@ -495,6 +485,210 @@ fn apply_mask_inplace(pm: &mut Pixmap, mask: &tiny_skia::Mask) {
         px[1] = ((px[1] as u16 * mu + 127) / 255) as u8;
         px[2] = ((px[2] as u16 * mu + 127) / 255) as u8;
         px[3] = ((px[3] as u16 * mu + 127) / 255) as u8;
+    }
+}
+
+#[inline]
+fn mul_premul_px(px: &mut [u8], cov: f32) {
+    if cov <= 0.0 {
+        px[0] = 0;
+        px[1] = 0;
+        px[2] = 0;
+        px[3] = 0;
+    } else if cov < 1.0 && px[3] != 0 {
+        let k = (cov * 255.0).round() as u16;
+        px[0] = ((px[0] as u16 * k + 127) / 255) as u8;
+        px[1] = ((px[1] as u16 * k + 127) / 255) as u8;
+        px[2] = ((px[2] as u16 * k + 127) / 255) as u8;
+        px[3] = ((px[3] as u16 * k + 127) / 255) as u8;
+    }
+}
+
+/// Zero-allocation analytical anti-aliased clip to an axis-aligned rounded rectangle
+/// `[rx, rx + rw] × [ry, ry + rh]` with corner radius `rad`.
+///
+/// Only touches pixels outside the bounding box, fractional 1px border strips, and the 4 small
+/// `rad × rad` corner regions — skipping >98% of interior pixels with zero heap allocations.
+fn clip_rounded_rect_inplace(pm: &mut PixmapMut<'_>, rx: f32, ry: f32, rw: f32, rh: f32, rad: f32) {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let data = pm.data_mut();
+    if rw <= 0.0 || rh <= 0.0 {
+        data.fill(0);
+        return;
+    }
+    let x_min = rx;
+    let y_min = ry;
+    let x_max = rx + rw;
+    let y_max = ry + rh;
+    let stride = w * 4;
+
+    let iy_start = (y_min.floor() as isize).clamp(0, h as isize) as usize;
+    let iy_end = (y_max.ceil() as isize).clamp(0, h as isize) as usize;
+    let ix_start = (x_min.floor() as isize).clamp(0, w as isize) as usize;
+    let ix_end = (x_max.ceil() as isize).clamp(0, w as isize) as usize;
+
+    if iy_start >= iy_end || ix_start >= ix_end {
+        data.fill(0);
+        return;
+    }
+
+    // 1) Zero rows and columns strictly outside the rounded rect's bounding box.
+    if iy_start > 0 {
+        data[..iy_start * stride].fill(0);
+    }
+    if iy_end < h {
+        data[iy_end * stride..].fill(0);
+    }
+    if ix_start > 0 || ix_end < w {
+        for y in iy_start..iy_end {
+            let row = y * stride;
+            if ix_start > 0 {
+                data[row..row + ix_start * 4].fill(0);
+            }
+            if ix_end < w {
+                data[row + ix_end * 4..row + stride].fill(0);
+            }
+        }
+    }
+
+    let r = rad.clamp(0.0, rw.min(rh) * 0.5);
+
+    // 2) Sharp axis-aligned rectangle (only anti-alias fractional 1px border strips).
+    if r <= 0.5 {
+        let top_cov = ((iy_start as f32 + 1.0).min(y_max) - (iy_start as f32).max(y_min)).clamp(0.0, 1.0);
+        if top_cov < 0.999 {
+            let row = iy_start * stride;
+            for x in ix_start..ix_end {
+                mul_premul_px(&mut data[row + x * 4..row + x * 4 + 4], top_cov);
+            }
+        }
+        if iy_end - 1 > iy_start {
+            let y = iy_end - 1;
+            let bot_cov = ((y as f32 + 1.0).min(y_max) - (y as f32).max(y_min)).clamp(0.0, 1.0);
+            if bot_cov < 0.999 {
+                let row = y * stride;
+                for x in ix_start..ix_end {
+                    mul_premul_px(&mut data[row + x * 4..row + x * 4 + 4], bot_cov);
+                }
+            }
+        }
+        let left_cov = ((ix_start as f32 + 1.0).min(x_max) - (ix_start as f32).max(x_min)).clamp(0.0, 1.0);
+        if left_cov < 0.999 {
+            for y in iy_start..iy_end {
+                let off = y * stride + ix_start * 4;
+                mul_premul_px(&mut data[off..off + 4], left_cov);
+            }
+        }
+        if ix_end - 1 > ix_start {
+            let x = ix_end - 1;
+            let right_cov = ((x as f32 + 1.0).min(x_max) - (x as f32).max(x_min)).clamp(0.0, 1.0);
+            if right_cov < 0.999 {
+                for y in iy_start..iy_end {
+                    let off = y * stride + x * 4;
+                    mul_premul_px(&mut data[off..off + 4], right_cov);
+                }
+            }
+        }
+        return;
+    }
+
+    // 3) Rounded rectangle: partition into 4 disjoint corner boxes + fractional straight edges.
+    let cx = x_min + rw * 0.5;
+    let cy = y_min + rh * 0.5;
+    let inner_hx = (rw * 0.5 - r).max(0.0);
+    let inner_hy = (rh * 0.5 - r).max(0.0);
+    let r_in = (r - 0.5).max(0.0);
+    let r_out = r + 0.5;
+    let r_in2 = r_in * r_in;
+    let r_out2 = r_out * r_out;
+
+    let top_end = ((y_min + r + 1.0).ceil() as isize).clamp(iy_start as isize, iy_end as isize) as usize;
+    let bot_start = (((y_max - r - 1.0).floor() as isize).clamp(iy_start as isize, iy_end as isize) as usize).max(top_end);
+    let left_end = ((x_min + r + 1.0).ceil() as isize).clamp(ix_start as isize, ix_end as isize) as usize;
+    let right_start = (((x_max - r - 1.0).floor() as isize).clamp(ix_start as isize, ix_end as isize) as usize).max(left_end);
+
+    let clip_corner_box = |data: &mut [u8], x0: usize, x1: usize, y0: usize, y1: usize| {
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let qy = (py - cy).abs() - inner_hy;
+            let row = y * stride;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let qx = (px - cx).abs() - inner_hx;
+                if qx > 0.0 && qy > 0.0 {
+                    let d2 = qx * qx + qy * qy;
+                    if d2 <= r_in2 {
+                        continue;
+                    }
+                    let off = row + x * 4;
+                    if d2 >= r_out2 {
+                        data[off] = 0;
+                        data[off + 1] = 0;
+                        data[off + 2] = 0;
+                        data[off + 3] = 0;
+                    } else {
+                        let cov = (0.5 - (d2.sqrt() - r)).clamp(0.0, 1.0);
+                        mul_premul_px(&mut data[off..off + 4], cov);
+                    }
+                } else {
+                    let sdf = qx.max(qy) - r;
+                    if sdf > -0.5 {
+                        let off = row + x * 4;
+                        mul_premul_px(&mut data[off..off + 4], (0.5 - sdf).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+    };
+
+    // 4 disjoint corner quadrants
+    clip_corner_box(data, ix_start, left_end, iy_start, top_end);
+    clip_corner_box(data, right_start, ix_end, iy_start, top_end);
+    clip_corner_box(data, ix_start, left_end, bot_start, iy_end);
+    clip_corner_box(data, right_start, ix_end, bot_start, iy_end);
+
+    // Fractional straight edges between the corner boxes (only 1px strips when sub-pixel positioned).
+    if left_end < right_start {
+        let top_cov = ((iy_start as f32 + 1.0).min(y_max) - (iy_start as f32).max(y_min)).clamp(0.0, 1.0);
+        if top_cov < 0.999 {
+            let row = iy_start * stride;
+            for x in left_end..right_start {
+                mul_premul_px(&mut data[row + x * 4..row + x * 4 + 4], top_cov);
+            }
+        }
+        if iy_end - 1 > iy_start {
+            let y = iy_end - 1;
+            let bot_cov = ((y as f32 + 1.0).min(y_max) - (y as f32).max(y_min)).clamp(0.0, 1.0);
+            if bot_cov < 0.999 {
+                let row = y * stride;
+                for x in left_end..right_start {
+                    mul_premul_px(&mut data[row + x * 4..row + x * 4 + 4], bot_cov);
+                }
+            }
+        }
+    }
+    if top_end < bot_start {
+        let left_cov = ((ix_start as f32 + 1.0).min(x_max) - (ix_start as f32).max(x_min)).clamp(0.0, 1.0);
+        if left_cov < 0.999 {
+            for y in top_end..bot_start {
+                let off = y * stride + ix_start * 4;
+                mul_premul_px(&mut data[off..off + 4], left_cov);
+            }
+        }
+        if ix_end - 1 > ix_start {
+            let x = ix_end - 1;
+            let right_cov = ((x as f32 + 1.0).min(x_max) - (x as f32).max(x_min)).clamp(0.0, 1.0);
+            if right_cov < 0.999 {
+                for y in top_end..bot_start {
+                    let off = y * stride + x * 4;
+                    mul_premul_px(&mut data[off..off + 4], right_cov);
+                }
+            }
+        }
     }
 }
 
@@ -608,31 +802,423 @@ fn walk_bounds(v: &Visual, now: Instant, parent_tf: Transform, parent_op: f32, a
 }
 
 thread_local! {
-    static COMPOSITE_BUF: RefCell<Option<Pixmap>> = const { RefCell::new(None) };
-    static SCRATCH_POOL: RefCell<Vec<Pixmap>> = const { RefCell::new(Vec::new()) };
+    static COMPOSITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static BLIT_XLUT: RefCell<Vec<(usize, usize, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn take_scratch(w: u32, h: u32) -> Option<Pixmap> {
-    let hit = SCRATCH_POOL.with_borrow_mut(|pool| {
-        pool.iter().position(|p| p.width() == w && p.height() == h).map(|i| pool.swap_remove(i))
-    });
-    if let Some(mut pm) = hit {
-        pm.fill(tiny_skia::Color::TRANSPARENT);
-        return Some(pm);
+/// Fast 1:1 premultiplied `SrcOver` blit at integer `(dst_x, dst_y)` with opacity `op_255` (`0..=255`).
+/// Uses 32-bit pixel loads and SWAR arithmetic, skipping transparent source pixels and empty destinations.
+fn blit_premul_1to1(dst: &mut PixmapMut<'_>, src: tiny_skia::PixmapRef<'_>, dst_x: i32, dst_y: i32, op_255: u32) {
+    if op_255 == 0 {
+        return;
     }
-    Pixmap::new(w, h)
+    let dw = dst.width() as i32;
+    let dh = dst.height() as i32;
+    let sw = src.width() as i32;
+    let sh = src.height() as i32;
+    let x0 = dst_x.max(0);
+    let y0 = dst_y.max(0);
+    let x1 = (dst_x + sw).min(dw);
+    let y1 = (dst_y + sh).min(dh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let copy_w = (x1 - x0) as usize;
+    let sx0 = (x0 - dst_x) as usize;
+    let sy0 = (y0 - dst_y) as usize;
+    let dx0 = x0 as usize;
+    let dy0 = y0 as usize;
+    let rows = (y1 - y0) as usize;
+    let sw_u = sw as usize;
+    let dw_u = dw as usize;
+    let (s_px, _) = src.data().as_chunks::<4>();
+    let (d_px, _) = dst.data_mut().as_chunks_mut::<4>();
+
+    if op_255 == 255 {
+        for r in 0..rows {
+            let s_row = &s_px[(sy0 + r) * sw_u + sx0..(sy0 + r) * sw_u + sx0 + copy_w];
+            let d_row = &mut d_px[(dy0 + r) * dw_u + dx0..(dy0 + r) * dw_u + dx0 + copy_w];
+            for (&sp, dp) in s_row.iter().zip(d_row.iter_mut()) {
+                let spx = u32::from_le_bytes(sp);
+                let sa = spx >> 24;
+                if sa == 0 {
+                    continue;
+                }
+                let dpx = u32::from_le_bytes(*dp);
+                if sa == 255 || dpx == 0 {
+                    *dp = sp;
+                    continue;
+                }
+                let inv = 255 - sa;
+                let drb = dpx & 0x00FF_00FF;
+                let dga = (dpx >> 8) & 0x00FF_00FF;
+                let trb = drb * inv + 0x0080_0080;
+                let tga = dga * inv + 0x0080_0080;
+                let drb_s = ((trb + ((trb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                let dga_s = ((tga + ((tga >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                let srb = spx & 0x00FF_00FF;
+                let sga = (spx >> 8) & 0x00FF_00FF;
+                let rb = (srb + drb_s).min(0x00FF_00FF);
+                let r_c = (srb & 0xFF) + (drb_s & 0xFF);
+                let b_c = (srb >> 16) + (drb_s >> 16);
+                let g_c = (sga & 0xFF) + (dga_s & 0xFF);
+                let a_c = sa + (dga_s >> 16);
+                let _ = rb;
+                *dp = [r_c.min(255) as u8, g_c.min(255) as u8, b_c.min(255) as u8, a_c.min(255) as u8];
+            }
+        }
+    } else {
+        for r in 0..rows {
+            let s_row = &s_px[(sy0 + r) * sw_u + sx0..(sy0 + r) * sw_u + sx0 + copy_w];
+            let d_row = &mut d_px[(dy0 + r) * dw_u + dx0..(dy0 + r) * dw_u + dx0 + copy_w];
+            for (&sp, dp) in s_row.iter().zip(d_row.iter_mut()) {
+                let spx = u32::from_le_bytes(sp);
+                if (spx >> 24) == 0 {
+                    continue;
+                }
+                let srb = spx & 0x00FF_00FF;
+                let sga = (spx >> 8) & 0x00FF_00FF;
+                let trb_o = srb * op_255 + 0x0080_0080;
+                let tga_o = sga * op_255 + 0x0080_0080;
+                let srb_o = ((trb_o + ((trb_o >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                let sga_o = ((tga_o + ((tga_o >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                let sa = sga_o >> 16;
+                if sa == 0 {
+                    continue;
+                }
+                let dpx = u32::from_le_bytes(*dp);
+                if dpx == 0 {
+                    *dp = (srb_o | (sga_o << 8)).to_le_bytes();
+                    continue;
+                }
+                let inv = 255 - sa;
+                let drb = dpx & 0x00FF_00FF;
+                let dga = (dpx >> 8) & 0x00FF_00FF;
+                let trb = drb * inv + 0x0080_0080;
+                let tga = dga * inv + 0x0080_0080;
+                let drb_s = ((trb + ((trb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                let dga_s = ((tga + ((tga >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                let r_c = (srb_o & 0xFF) + (drb_s & 0xFF);
+                let b_c = (srb_o >> 16) + (drb_s >> 16);
+                let g_c = (sga_o & 0xFF) + (dga_s & 0xFF);
+                let a_c = sa + (dga_s >> 16);
+                *dp = [r_c.min(255) as u8, g_c.min(255) as u8, b_c.min(255) as u8, a_c.min(255) as u8];
+            }
+        }
+    }
 }
 
-fn return_scratch(pm: Pixmap) {
-    SCRATCH_POOL.with_borrow_mut(|pool| {
-        if pool.len() < 8 {
-            pool.push(pm);
+/// Fast axis-aligned SWAR 8.8 fixed-point bilinear blitter (with 1:1 fast path and rotated fallback).
+/// Uses 32-bit pixel loads, skips transparent quads in one check, and skips `SrcOver` on empty destinations.
+fn blit_pixmap_fast(dst: &mut PixmapMut<'_>, src: tiny_skia::PixmapRef<'_>, tf: Transform, opacity: f32) {
+    let op_255 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if op_255 == 0 {
+        return;
+    }
+    let axis_aligned = tf.kx.abs() <= 1e-4 && tf.ky.abs() <= 1e-4 && tf.sx > 1e-4 && tf.sy > 1e-4;
+    if !axis_aligned {
+        let paint = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..Default::default() };
+        dst.draw_pixmap(0, 0, src, &paint, tf, None);
+        return;
+    }
+    let unscaled = (tf.sx - 1.0).abs() < 1e-3 && (tf.sy - 1.0).abs() < 1e-3;
+    let aligned = (tf.tx - tf.tx.round()).abs() < 0.05 && (tf.ty - tf.ty.round()).abs() < 0.05;
+    if unscaled && aligned {
+        blit_premul_1to1(dst, src, tf.tx.round() as i32, tf.ty.round() as i32, op_255);
+        return;
+    }
+
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let dw = dst.width() as usize;
+    let dh = dst.height() as usize;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    let dx0 = (tf.tx.floor() as isize).clamp(0, dw as isize) as usize;
+    let dy0 = (tf.ty.floor() as isize).clamp(0, dh as isize) as usize;
+    let dx1 = ((tf.tx + sw as f32 * tf.sx).ceil() as isize).clamp(0, dw as isize) as usize;
+    let dy1 = ((tf.ty + sh as f32 * tf.sy).ceil() as isize).clamp(0, dh as isize) as usize;
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
+
+    let inv_sx = 1.0 / tf.sx;
+    let inv_sy = 1.0 / tf.sy;
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
+    let (s_px, _) = src.data().as_chunks::<4>();
+    let (d_px, _) = dst.data_mut().as_chunks_mut::<4>();
+
+    BLIT_XLUT.with_borrow_mut(|xlut| {
+        xlut.clear();
+        xlut.reserve(dx1 - dx0);
+        for x in dx0..dx1 {
+            let fx = ((x as f32 + 0.5) - tf.tx) * inv_sx - 0.5;
+            let ix0 = fx.floor().clamp(0.0, max_sx) as usize;
+            let ix1 = (ix0 + 1).min(sw - 1);
+            let wx = ((fx - ix0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+            xlut.push((ix0, ix1, wx));
+        }
+
+        for y in dy0..dy1 {
+            let fy = ((y as f32 + 0.5) - tf.ty) * inv_sy - 0.5;
+            let iy0 = fy.floor().clamp(0.0, max_sy) as usize;
+            let iy1 = (iy0 + 1).min(sh - 1);
+            let wy = ((fy - iy0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+            let inv_wy = 256 - wy;
+            let row0 = &s_px[iy0 * sw..(iy0 + 1) * sw];
+            let row1 = &s_px[iy1 * sw..(iy1 + 1) * sw];
+            let dst_row = &mut d_px[y * dw + dx0..y * dw + dx1];
+
+            if op_255 == 255 {
+                for (&(i0, i1, wx), dp) in xlut.iter().zip(dst_row.iter_mut()) {
+                    let p00 = u32::from_le_bytes(row0[i0]);
+                    let p10 = u32::from_le_bytes(row0[i1]);
+                    let p01 = u32::from_le_bytes(row1[i0]);
+                    let p11 = u32::from_le_bytes(row1[i1]);
+                    if ((p00 | p10 | p01 | p11) >> 24) == 0 {
+                        continue;
+                    }
+                    let inv_wx = 256 - wx;
+                    let rb_t = (((p00 & 0x00FF_00FF) * inv_wx + (p10 & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let rb_b = (((p01 & 0x00FF_00FF) * inv_wx + (p11 & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let rb = ((rb_t * inv_wy + rb_b * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+
+                    let ga_t = ((((p00 >> 8) & 0x00FF_00FF) * inv_wx + ((p10 >> 8) & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let ga_b = ((((p01 >> 8) & 0x00FF_00FF) * inv_wx + ((p11 >> 8) & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let ga = ((ga_t * inv_wy + ga_b * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+
+                    let sa = ga >> 16;
+                    let dpx = u32::from_le_bytes(*dp);
+                    if sa == 255 || dpx == 0 {
+                        *dp = (rb | (ga << 8)).to_le_bytes();
+                    } else if sa > 0 {
+                        let inv = 255 - sa;
+                        let drb = dpx & 0x00FF_00FF;
+                        let dga = (dpx >> 8) & 0x00FF_00FF;
+                        let trb = drb * inv + 0x0080_0080;
+                        let tga = dga * inv + 0x0080_0080;
+                        let drb_s = ((trb + ((trb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                        let dga_s = ((tga + ((tga >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                        let r_c = (rb & 0xFF) + (drb_s & 0xFF);
+                        let b_c = (rb >> 16) + (drb_s >> 16);
+                        let g_c = (ga & 0xFF) + (dga_s & 0xFF);
+                        let a_c = sa + (dga_s >> 16);
+                        *dp = [r_c.min(255) as u8, g_c.min(255) as u8, b_c.min(255) as u8, a_c.min(255) as u8];
+                    }
+                }
+            } else {
+                for (&(i0, i1, wx), dp) in xlut.iter().zip(dst_row.iter_mut()) {
+                    let p00 = u32::from_le_bytes(row0[i0]);
+                    let p10 = u32::from_le_bytes(row0[i1]);
+                    let p01 = u32::from_le_bytes(row1[i0]);
+                    let p11 = u32::from_le_bytes(row1[i1]);
+                    if ((p00 | p10 | p01 | p11) >> 24) == 0 {
+                        continue;
+                    }
+                    let inv_wx = 256 - wx;
+                    let rb_t = (((p00 & 0x00FF_00FF) * inv_wx + (p10 & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let rb_b = (((p01 & 0x00FF_00FF) * inv_wx + (p11 & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let rb_raw = ((rb_t * inv_wy + rb_b * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+
+                    let ga_t = ((((p00 >> 8) & 0x00FF_00FF) * inv_wx + ((p10 >> 8) & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let ga_b = ((((p01 >> 8) & 0x00FF_00FF) * inv_wx + ((p11 >> 8) & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let ga_raw = ((ga_t * inv_wy + ga_b * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+
+                    let trb_o = rb_raw * op_255 + 0x0080_0080;
+                    let tga_o = ga_raw * op_255 + 0x0080_0080;
+                    let rb = ((trb_o + ((trb_o >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                    let ga = ((tga_o + ((tga_o >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+
+                    let sa = ga >> 16;
+                    if sa == 0 {
+                        continue;
+                    }
+                    let dpx = u32::from_le_bytes(*dp);
+                    if dpx == 0 {
+                        *dp = (rb | (ga << 8)).to_le_bytes();
+                        continue;
+                    }
+                    let inv = 255 - sa;
+                    let drb = dpx & 0x00FF_00FF;
+                    let dga = (dpx >> 8) & 0x00FF_00FF;
+                    let trb = drb * inv + 0x0080_0080;
+                    let tga = dga * inv + 0x0080_0080;
+                    let drb_s = ((trb + ((trb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                    let dga_s = ((tga + ((tga >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                    let r_c = (rb & 0xFF) + (drb_s & 0xFF);
+                    let b_c = (rb >> 16) + (drb_s >> 16);
+                    let g_c = (ga & 0xFF) + (dga_s & 0xFF);
+                    let a_c = sa + (dga_s >> 16);
+                    *dp = [r_c.min(255) as u8, g_c.min(255) as u8, b_c.min(255) as u8, a_c.min(255) as u8];
+                }
+            }
         }
     });
 }
 
-/// Apply smoothstep top and bottom alpha fade ramps to a premultiplied RGBA `Pixmap` in place.
-fn apply_edge_fade_inplace(pm: &mut Pixmap, fade_top: f32, fade_bottom: f32) {
+/// Fused single-pass glass material renderer: samples the blurred wallpaper (when present and
+/// `!solid`) with 32-bit SWAR 8.8 bilinear interpolation, composites the vertical `tint_top → tint_bot`
+/// gradient + top specular sheen in one integer scanline loop, and analytically clips the 4 rounded
+/// corners. Replaces 5 separate full-panel passes + 2 `LinearGradient` `fill_path`s.
+#[allow(clippy::too_many_arguments)]
+fn render_glass_body_fused(
+    out: &mut PixmapMut<'_>,
+    wall: Option<&Pixmap>,
+    screen_w: f32,
+    screen_h: f32,
+    screen_x: f32,
+    screen_y: f32,
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    rad: f32,
+    tint_top: Color,
+    tint_bot: Color,
+    sheen_max: f32,
+    solid: bool,
+    op: f32,
+) {
+    let pw = out.width() as usize;
+    let ph = out.height() as usize;
+    if pw == 0 || ph == 0 || rect_w <= 0.0 || rect_h <= 0.0 {
+        return;
+    }
+    let inv_rh = 1.0 / rect_h.max(1.0);
+    let op_255 = (op.clamp(0.0, 1.0) * 255.0).round() as u32;
+
+    if let Some(wall_pm) = wall.filter(|_| !solid && op_255 > 0) {
+        let ww = wall_pm.width() as usize;
+        let wh = wall_pm.height() as usize;
+        let (w_px, _) = wall_pm.data().as_chunks::<4>();
+        let (d_px, _) = out.data_mut().as_chunks_mut::<4>();
+        let inv_sw = ww as f32 / screen_w.max(1.0);
+        let inv_sh = wh as f32 / screen_h.max(1.0);
+        let max_wx = (ww.saturating_sub(1)) as f32;
+        let max_wy = (wh.saturating_sub(1)) as f32;
+
+        BLIT_XLUT.with_borrow_mut(|xlut| {
+            xlut.clear();
+            xlut.reserve(pw);
+            for x in 0..pw {
+                let fx = (screen_x + x as f32 + 0.5) * inv_sw - 0.5;
+                let ix0 = fx.floor().clamp(0.0, max_wx) as usize;
+                let ix1 = (ix0 + 1).min(ww - 1);
+                let wx = ((fx - ix0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+                xlut.push((ix0, ix1, wx));
+            }
+            for y in 0..ph {
+                let t = ((y as f32 + 0.5 - rect_y) * inv_rh).clamp(0.0, 1.0);
+                let ta = (tint_top.a + (tint_bot.a - tint_top.a) * t) * op;
+                let tr = (tint_top.r + (tint_bot.r - tint_top.r) * t) * ta;
+                let tg = (tint_top.g + (tint_bot.g - tint_top.g) * t) * ta;
+                let tb = (tint_top.b + (tint_bot.b - tint_top.b) * t) * ta;
+                let sa = if sheen_max > 0.0 && t < 0.32 { sheen_max * op * (1.0 - t / 0.32) } else { 0.0 };
+                let inv_s = 1.0 - sa;
+                let or = ((sa + tr * inv_s).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let og = ((sa + tg * inv_s).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let ob = ((sa + tb * inv_s).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let oa = ((sa + ta * inv_s).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let inv_oa = 255 - oa;
+
+                let fy = (screen_y + y as f32 + 0.5) * inv_sh - 0.5;
+                let iy0 = fy.floor().clamp(0.0, max_wy) as usize;
+                let iy1 = (iy0 + 1).min(wh - 1);
+                let wy = ((fy - iy0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+                let inv_wy = 256 - wy;
+                let row0 = &w_px[iy0 * ww..(iy0 + 1) * ww];
+                let row1 = &w_px[iy1 * ww..(iy1 + 1) * ww];
+                let dst_row = &mut d_px[y * pw..(y + 1) * pw];
+
+                let wall_mul = if op_255 == 255 { inv_oa } else { (inv_oa * op_255 + 127) / 255 };
+                for (&(i0, i1, wx), dp) in xlut.iter().zip(dst_row.iter_mut()) {
+                    let inv_wx = 256 - wx;
+                    let p00 = u32::from_le_bytes(row0[i0]);
+                    let p10 = u32::from_le_bytes(row0[i1]);
+                    let p01 = u32::from_le_bytes(row1[i0]);
+                    let p11 = u32::from_le_bytes(row1[i1]);
+
+                    let rb_t = (((p00 & 0x00FF_00FF) * inv_wx + (p10 & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let rb_b = (((p01 & 0x00FF_00FF) * inv_wx + (p11 & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let wrb = ((rb_t * inv_wy + rb_b * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+
+                    let ga_t = ((((p00 >> 8) & 0x00FF_00FF) * inv_wx + ((p10 >> 8) & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let ga_b = ((((p01 >> 8) & 0x00FF_00FF) * inv_wx + ((p11 >> 8) & 0x00FF_00FF) * wx + 0x0080_0080) >> 8) & 0x00FF_00FF;
+                    let wga = ((ga_t * inv_wy + ga_b * wy + 0x0080_0080) >> 8) & 0x00FF_00FF;
+
+                    let trb = wrb * wall_mul + 0x0080_0080;
+                    let tga = wga * wall_mul + 0x0080_0080;
+                    let wrb_s = ((trb + ((trb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                    let wga_s = ((tga + ((tga >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+
+                    *dp = [
+                        (or + (wrb_s & 0xFF)).min(255) as u8,
+                        (og + (wga_s & 0xFF)).min(255) as u8,
+                        (ob + (wrb_s >> 16)).min(255) as u8,
+                        (oa + (wga_s >> 16)).min(255) as u8,
+                    ];
+                }
+            }
+        });
+    } else {
+        let (d_px, _) = out.data_mut().as_chunks_mut::<4>();
+        for y in 0..ph {
+            let t = ((y as f32 + 0.5 - rect_y) * inv_rh).clamp(0.0, 1.0);
+            let ta = (tint_top.a + (tint_bot.a - tint_top.a) * t) * op;
+            let tr = (tint_top.r + (tint_bot.r - tint_top.r) * t) * ta;
+            let tg = (tint_top.g + (tint_bot.g - tint_top.g) * t) * ta;
+            let tb = (tint_top.b + (tint_bot.b - tint_top.b) * t) * ta;
+            let sa = if !solid && sheen_max > 0.0 && t < 0.32 { sheen_max * op * (1.0 - t / 0.32) } else { 0.0 };
+            let inv_s = 1.0 - sa;
+            let px = [
+                ((sa + tr * inv_s).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((sa + tg * inv_s).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((sa + tb * inv_s).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((sa + ta * inv_s).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            d_px[y * pw..(y + 1) * pw].fill(px);
+        }
+    }
+
+    clip_rounded_rect_inplace(out, rect_x, rect_y, rect_w, rect_h, rad);
+}
+
+fn take_scratch_buf(bytes: usize) -> Vec<u8> {
+    let mut buf = SCRATCH_POOL.with_borrow_mut(|pool| {
+        // Prefer the smallest pooled buffer that already fits without reallocating.
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= bytes)
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i)
+            .or_else(|| pool.iter().enumerate().max_by_key(|(_, b)| b.capacity()).map(|(i, _)| i));
+        best.map(|i| pool.swap_remove(i)).unwrap_or_default()
+    });
+    if buf.len() < bytes {
+        buf.resize(bytes, 0);
+    }
+    buf[..bytes].fill(0);
+    buf
+}
+
+fn return_scratch_buf(buf: Vec<u8>) {
+    // Avoid retaining abnormally huge one-off allocations forever.
+    if buf.capacity() > 32 * 1024 * 1024 {
+        return;
+    }
+    SCRATCH_POOL.with_borrow_mut(|pool| {
+        if pool.len() < 8 {
+            pool.push(buf);
+        }
+    });
+}
+
+/// Apply smoothstep top and bottom alpha fade ramps to a premultiplied RGBA `PixmapMut` in place.
+fn apply_edge_fade_inplace(pm: &mut PixmapMut<'_>, fade_top: f32, fade_bottom: f32) {
     let w = pm.width() as usize;
     let h = pm.height() as usize;
     if w == 0 || h == 0 {
@@ -686,12 +1272,14 @@ pub fn composite_into(root: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixma
         oy: 0.0,
         wall_id: bg_wall.map_or(0, |p| p.data().as_ptr() as u64),
     };
-    render_node(root, target, bg_wall, now, Transform::identity(), 1.0, ctx, false);
+    let mut pm = target.as_mut();
+    render_node(root, &mut pm, bg_wall, now, Transform::identity(), 1.0, ctx, false);
 }
 
-/// Composite only `region = (rx, ry, rw, rh)` of the `screen_w × screen_h` canvas into a compact
-/// premultiplied **BGRA** buffer ready for X11 `PutImage` / MIT-SHM.
-pub fn composite_region_bgra(
+/// Composite only `region = (rx, ry, rw, rh)` of the `screen_w × screen_h` canvas into a pooled
+/// premultiplied **RGBA** buffer and pass the pixel slice directly to `f` with zero per-frame heap
+/// allocations or extra frame copies.
+pub fn composite_region_rgba_with<R>(
     root: &Visual,
     screen_w: u32,
     screen_h: u32,
@@ -699,23 +1287,22 @@ pub fn composite_region_bgra(
     bg_wall: Option<&Bitmap>,
     thumbs: &[(Rect, f32, Rc<Bitmap>)],
     now: Instant,
-) -> Vec<u8> {
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
     let (rx, ry, rw, rh) = region;
     let rw = rw.max(1);
     let rh = rh.max(1);
-    let mut pm = COMPOSITE_BUF
-        .with_borrow_mut(|slot| {
-            if slot.as_ref().is_some_and(|p| p.width() == rw && p.height() == rh) {
-                slot.take()
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| Pixmap::new(rw, rh).unwrap_or_else(|| Pixmap::new(1, 1).unwrap()));
-    if pm.width() != rw || pm.height() != rh {
-        return vec![];
+    let bytes = (rw as usize) * (rh as usize) * 4;
+    let mut buf = COMPOSITE_BUF.with_borrow_mut(std::mem::take);
+    if buf.len() < bytes {
+        buf.resize(bytes, 0);
     }
-    pm.fill(tiny_skia::Color::TRANSPARENT);
+    buf[..bytes].fill(0);
+
+    let Some(mut pm) = PixmapMut::from_bytes(&mut buf[..bytes], rw, rh) else {
+        COMPOSITE_BUF.with_borrow_mut(|slot| *slot = buf);
+        return f(&[]);
+    };
     tick_tree(root, now);
     let wall_pm = bg_wall.and_then(|b| b.pixmap());
     let ctx = RenderCtx {
@@ -749,25 +1336,43 @@ pub fn composite_region_bgra(
             let cw = (bx1 - bx0).max(0) as u32;
             let ch = (by1 - by0).max(0) as u32;
             if cw > 0 && ch > 0 {
-                if let Some(mut tmp) = take_scratch(cw, ch) {
+                let cbytes = (cw as usize) * (ch as usize) * 4;
+                let mut tbuf = take_scratch_buf(cbytes);
+                if let Some(mut tmp) = PixmapMut::from_bytes(&mut tbuf[..cbytes], cw, ch) {
                     let tf = Transform::from_row(sx, 0.0, 0.0, sy, lx - bx0 as f32, ly - by0 as f32);
                     tmp.draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, None);
-                    if let Some(mask) = cached_rounded_mask(cw, ch, *radius) {
-                        apply_mask_inplace(&mut tmp, &mask);
-                    }
+                    clip_rounded_rect_inplace(&mut tmp, lx - bx0 as f32, ly - by0 as f32, r.w, r.h, *radius);
                     pm.draw_pixmap(bx0, by0, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-                    return_scratch(tmp);
-                    continue;
                 }
+                return_scratch_buf(tbuf);
+                continue;
             }
         }
         let tf = Transform::from_row(sx, 0.0, 0.0, sy, lx, ly);
         pm.draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, None);
     }
-    let mut out = pm.data().to_vec();
-    effect::swap_rb(&mut out);
-    COMPOSITE_BUF.with_borrow_mut(|slot| *slot = Some(pm));
-    out
+
+    let result = f(&buf[..bytes]);
+    COMPOSITE_BUF.with_borrow_mut(|slot| *slot = buf);
+    result
+}
+
+/// Composite only `region = (rx, ry, rw, rh)` of the `screen_w × screen_h` canvas into a compact
+/// premultiplied **BGRA** buffer ready for X11 `PutImage` / MIT-SHM.
+pub fn composite_region_bgra(
+    root: &Visual,
+    screen_w: u32,
+    screen_h: u32,
+    region: (i32, i32, u32, u32),
+    bg_wall: Option<&Bitmap>,
+    thumbs: &[(Rect, f32, Rc<Bitmap>)],
+    now: Instant,
+) -> Vec<u8> {
+    composite_region_rgba_with(root, screen_w, screen_h, region, bg_wall, thumbs, now, |rgba| {
+        let mut out = vec![0u8; rgba.len()];
+        effect::copy_rgba_to_bgra(rgba, &mut out);
+        out
+    })
 }
 
 /// Composite `root` into a fresh `w × h` premultiplied **BGRA** buffer ready for X11 `PutImage`,
@@ -797,7 +1402,7 @@ fn node_val(n: &Node, prop: Prop, base: f32, now: Instant) -> f32 {
     base
 }
 
-fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: Instant, parent_tf: Transform, parent_op: f32, ctx: RenderCtx, parent_animating: bool) {
+fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>, now: Instant, parent_tf: Transform, parent_op: f32, ctx: RenderCtx, parent_animating: bool) {
     let n = v.0.borrow();
     if !n.visible {
         return;
@@ -806,14 +1411,18 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
     if op <= 0.002 {
         return;
     }
+    let shape_morphing = !n.w.settled(now)
+        || !n.h.settled(now)
+        || !n.radius.settled(now)
+        || n.kf.iter().any(|k| matches!(k.prop, Prop::Width | Prop::Height | Prop::Radius));
     let node_animating = parent_animating
+        || shape_morphing
         || !n.x.settled(now)
         || !n.y.settled(now)
-        || !n.w.settled(now)
-        || !n.h.settled(now)
         || !n.scale_x.settled(now)
         || !n.scale_y.settled(now)
-        || !n.radius.settled(now);
+        || !n.rotation.settled(now)
+        || n.kf.iter().any(|k| matches!(k.prop, Prop::OffsetX | Prop::OffsetY | Prop::ScaleX | Prop::ScaleY | Prop::Rotation));
     let (tf, w, h, radius) = node_transform(&n, now, parent_tf);
 
     match &n.content {
@@ -868,25 +1477,22 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
         }
         NodeContent::Layer(pm_cell) => {
             if let Some(pm) = pm_cell.borrow().as_ref() {
-                let mut paint = PixmapPaint { opacity: op, quality: FilterQuality::Bilinear, ..Default::default() };
                 if w > 0.0 && h > 0.0 && ((w - pm.width() as f32).abs() > 1.0 || (h - pm.height() as f32).abs() > 1.0) {
                     let ltf = tf.pre_scale(w / pm.width() as f32, h / pm.height() as f32);
-                    paint.quality = FilterQuality::Bilinear;
-                    target.draw_pixmap(0, 0, pm.as_ref(), &paint, ltf, None);
+                    blit_pixmap_fast(target, pm.as_ref(), ltf, op);
                 } else {
-                    target.draw_pixmap(0, 0, pm.as_ref(), &paint, tf, None);
+                    blit_pixmap_fast(target, pm.as_ref(), tf, op);
                 }
             }
         }
         NodeContent::Bitmap(bmp) => {
             if let Some(pm) = bmp.pixmap() {
-                let paint = PixmapPaint { opacity: op, quality: FilterQuality::Bilinear, ..Default::default() };
                 let ltf = if w > 0.0 && h > 0.0 {
                     tf.pre_scale(w / pm.width().max(1) as f32, h / pm.height().max(1) as f32)
                 } else {
                     tf
                 };
-                target.draw_pixmap(0, 0, pm.as_ref().as_ref(), &paint, ltf, None);
+                blit_pixmap_fast(target, pm.as_ref().as_ref(), ltf, op);
             }
         }
         NodeContent::Glass { shadow_alpha, shadow_reach, tint_top, tint_bot, rim, over_blur, blur_sigma, solid, radius: rr } => {
@@ -915,80 +1521,72 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                         shadow_r: shadow_reach.max(0.0).round() as u16,
                     };
                     let mut cache_slot = n.glass_cache.borrow_mut();
-                    let needs_bake = cache_slot.as_ref().is_none_or(|c| c.key != key);
-                    if needs_bake && node_animating {
-                        // Fast 60 FPS morph path: soft 3-pass shadow + nearest wallpaper + tint + sheen + rim,
-                        // avoiding expensive per-frame Gaussian shadow blur while sliding/resizing.
+                    let exact_hit = cache_slot.as_ref().is_some_and(|c| c.key == key);
+                    let motion_hit = !exact_hit
+                        && node_animating
+                        && !shape_morphing
+                        && cache_slot.as_ref().is_some_and(|c| c.key.same_surface(&key));
+                    let needs_bake = !exact_hit && !motion_hit;
+                    if needs_bake && shape_morphing {
+                        // Fast zero-alloc single-pass morph path while width/height/radius are actively springing.
                         drop(cache_slot);
                         if has_shadow {
-                            for i in 0..3 {
-                                let t = (i + 1) as f32 / 3.0;
-                                let spread = *shadow_reach * t * 0.45;
-                                let dy = *shadow_reach * t * 0.22;
-                                let a = *shadow_alpha * op * (1.0 - t * 0.65) * 0.40;
-                                if let Some(sp) = icons::rounded_rect(-spread, -spread + dy, w + spread * 2.0, h + spread * 2.0, rad + spread * 0.7) {
-                                    let mut paint = Paint::default();
-                                    paint.set_color(sk_col(Color::BLACK.alpha(a)));
-                                    paint.anti_alias = true;
-                                    target.fill_path(&sp, &paint, FillRule::Winding, tf, None);
-                                }
+                            let spread = *shadow_reach * 0.38;
+                            let dy = *shadow_reach * 0.18;
+                            let a = *shadow_alpha * op * 0.42;
+                            if let Some(sp) = icons::rounded_rect(-spread, -spread + dy, w + spread * 2.0, h + spread * 2.0, rad + spread * 0.7) {
+                                let mut paint = Paint::default();
+                                paint.set_color(sk_col(Color::BLACK.alpha(a)));
+                                paint.anti_alias = true;
+                                target.fill_path(&sp, &paint, FillRule::Winding, tf, None);
                             }
                         }
-                        if let Some(path) = icons::rounded_rect(0.0, 0.0, w, h, rad) {
-                            if let Some(wall) = bg_wall.filter(|_| !*solid) {
-                                let bx0 = tf.tx.floor().max(0.0) as i32;
-                                let by0 = tf.ty.floor().max(0.0) as i32;
-                                let bx1 = (tf.tx + w * tf.sx).ceil().min(target.width() as f32) as i32;
-                                let by1 = (tf.ty + h * tf.sy).ceil().min(target.height() as f32) as i32;
-                                let cw = (bx1 - bx0).max(0) as u32;
-                                let ch = (by1 - by0).max(0) as u32;
-                                if cw > 0 && ch > 0 {
-                                    if let Some(mut wtmp) = take_scratch(cw, ch) {
-                                        let paint = PixmapPaint { opacity: op, quality: FilterQuality::Bilinear, ..Default::default() };
-                                        let sx = ctx.screen_w / wall.width().max(1) as f32;
-                                        let sy = ctx.screen_h / wall.height().max(1) as f32;
-                                        let wtf = Transform::from_row(sx, 0.0, 0.0, sy, -(ctx.ox + bx0 as f32), -(ctx.oy + by0 as f32));
-                                        wtmp.draw_pixmap(0, 0, wall.as_ref(), &paint, wtf, None);
-                                        if let Some(mut mask) = tiny_skia::Mask::new(cw, ch) {
-                                            mask.fill_path(&path, FillRule::Winding, true, tf.post_translate(-bx0 as f32, -by0 as f32));
-                                            apply_mask_inplace(&mut wtmp, &mask);
-                                        }
-                                        target.draw_pixmap(bx0, by0, wtmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-                                        return_scratch(wtmp);
-                                    }
+                        if tf.kx.abs() <= 1e-4 && tf.ky.abs() <= 1e-4 && tf.sx > 1e-4 && tf.sy > 1e-4 {
+                            let bx0 = tf.tx.floor().max(0.0) as i32;
+                            let by0 = tf.ty.floor().max(0.0) as i32;
+                            let bx1 = (tf.tx + w * tf.sx).ceil().min(target.width() as f32) as i32;
+                            let by1 = (tf.ty + h * tf.sy).ceil().min(target.height() as f32) as i32;
+                            let cw = (bx1 - bx0).max(0) as u32;
+                            let ch = (by1 - by0).max(0) as u32;
+                            if cw > 0 && ch > 0 {
+                                let cbytes = (cw as usize) * (ch as usize) * 4;
+                                let mut wbuf = take_scratch_buf(cbytes);
+                                if let Some(mut wtmp) = PixmapMut::from_bytes(&mut wbuf[..cbytes], cw, ch) {
+                                    let rr = rad * (tf.sx.abs() + tf.sy.abs()) * 0.5;
+                                    render_glass_body_fused(
+                                        &mut wtmp,
+                                        bg_wall,
+                                        ctx.screen_w,
+                                        ctx.screen_h,
+                                        ctx.ox + bx0 as f32,
+                                        ctx.oy + by0 as f32,
+                                        tf.tx - bx0 as f32,
+                                        tf.ty - by0 as f32,
+                                        w * tf.sx,
+                                        h * tf.sy,
+                                        rr,
+                                        *tint_top,
+                                        *tint_bot,
+                                        0.11,
+                                        *solid,
+                                        op,
+                                    );
+                                    blit_premul_1to1(target, wtmp.as_ref(), bx0, by0, 255);
                                 }
+                                return_scratch_buf(wbuf);
                             }
+                        } else if let Some(path) = icons::rounded_rect(0.0, 0.0, w, h, rad) {
                             let mut paint = Paint::default();
+                            paint.set_color(sk_col(tint_top.alpha(tint_top.a * op)));
                             paint.anti_alias = true;
-                            let gstops = vec![
-                                GradientStop::new(0.0, sk_col(tint_top.alpha(tint_top.a * op))),
-                                GradientStop::new(1.0, sk_col(tint_bot.alpha(tint_bot.a * op))),
-                            ];
-                            if let Some(shader) = tiny_skia::LinearGradient::new(Point::from_xy(0.0, 0.0), Point::from_xy(0.0, h), gstops, SpreadMode::Pad, Transform::identity()) {
-                                paint.shader = shader;
-                            } else {
-                                paint.set_color(sk_col(tint_top.alpha(tint_top.a * op)));
-                            }
                             target.fill_path(&path, &paint, FillRule::Winding, tf, None);
-                            if !*solid {
-                                let sheen_stops = vec![
-                                    GradientStop::new(0.0, sk_col(Color::WHITE.alpha(0.11 * op))),
-                                    GradientStop::new(0.32, sk_col(Color::WHITE.alpha(0.0))),
-                                ];
-                                if let Some(shader) = tiny_skia::LinearGradient::new(Point::from_xy(0.0, 0.0), Point::from_xy(0.0, h), sheen_stops, SpreadMode::Pad, Transform::identity()) {
-                                    let mut sp = Paint::default();
-                                    sp.shader = shader;
-                                    sp.anti_alias = true;
-                                    target.fill_path(&path, &sp, FillRule::Winding, tf, None);
-                                }
-                            }
-                            if rim.a > 0.005 {
-                                if let Some(rp) = icons::rounded_rect(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
-                                    let mut rpaint = Paint::default();
-                                    rpaint.set_color(sk_col(rim.alpha(rim.a * op)));
-                                    rpaint.anti_alias = true;
-                                    target.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, tf, None);
-                                }
+                        }
+                        if rim.a > 0.005 {
+                            if let Some(rp) = icons::rounded_rect(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
+                                let mut rpaint = Paint::default();
+                                rpaint.set_color(sk_col(rim.alpha(rim.a * op)));
+                                rpaint.anti_alias = true;
+                                target.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, tf, None);
                             }
                         }
                     } else {
@@ -997,7 +1595,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                             let ch = ph + (pad * 2) as u32;
                             if let Some(mut cpm) = Pixmap::new(cw, ch) {
                                 let pf = pad as f32;
-                                // 1) Dual-layer studio drop shadow (wide ambient blur + tight contact shadow)
+                                // 1) Dual-layer studio drop shadow (fast 4× single-channel ambient blur + tight contact shadow)
                                 if has_shadow {
                                     let dy = *shadow_reach * 0.20;
                                     if let Some(sp) = icons::rounded_rect(pf, pf + dy, pw as f32, ph as f32, rad) {
@@ -1006,9 +1604,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                                         paint.anti_alias = true;
                                         cpm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
                                         let sigma = (*shadow_reach * 0.34).clamp(3.0, 13.0);
-                                        let cwu = cw as usize;
-                                        let chu = ch as usize;
-                                        effect::blur_region_inplace(cpm.data_mut(), cwu, chu, 0, 0, cwu, chu, sigma);
+                                        effect::blur_shadow_alpha_inplace(cpm.data_mut(), cw as usize, ch as usize, sigma);
                                     }
                                     // Tight subtle contact shadow directly below glass edge
                                     if let Some(cp) = icons::rounded_rect(pf - 0.5, pf + 1.2, pw as f32 + 1.0, ph as f32 + 0.5, rad + 0.5) {
@@ -1018,115 +1614,65 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                                         cpm.fill_path(&cp, &paint, FillRule::Winding, Transform::identity(), None);
                                     }
                                 }
-                                if let Some(path) = icons::rounded_rect(0.0, 0.0, pw as f32, ph as f32, rad) {
+                                // 2–4) Fused single-pass blurred wallpaper + tint gradient + top specular sheen + analytical corners
+                                {
+                                    let wbytes = (pw as usize) * (ph as usize) * 4;
+                                    let mut wbuf = take_scratch_buf(wbytes);
+                                    if let Some(mut wtmp) = PixmapMut::from_bytes(&mut wbuf[..wbytes], pw, ph) {
+                                        render_glass_body_fused(
+                                            &mut wtmp,
+                                            bg_wall,
+                                            ctx.screen_w,
+                                            ctx.screen_h,
+                                            sx_px as f32,
+                                            sy_px as f32,
+                                            0.0,
+                                            0.0,
+                                            pw as f32,
+                                            ph as f32,
+                                            rad,
+                                            *tint_top,
+                                            *tint_bot,
+                                            0.12,
+                                            *solid,
+                                            1.0,
+                                        );
+                                        let mut cpm_mut = cpm.as_mut();
+                                        blit_premul_1to1(&mut cpm_mut, wtmp.as_ref(), pad, pad, 255);
+                                    }
+                                    return_scratch_buf(wbuf);
+                                }
+                                // 5) 1px crisp rim border with subtle brighter top edge
+                                if rim.a > 0.005 {
                                     let body_tf = Transform::from_translate(pf, pf);
-                                    // 2) Wallpaper backdrop (nearest sample — wall is already blurred)
-                                    if let Some(wall) = bg_wall.filter(|_| !*solid) {
-                                        if let Some(mut wtmp) = take_scratch(pw, ph) {
-                                            let paint = PixmapPaint { opacity: 1.0, quality: FilterQuality::Bilinear, ..Default::default() };
-                                            let sx = ctx.screen_w / wall.width().max(1) as f32;
-                                            let sy = ctx.screen_h / wall.height().max(1) as f32;
-                                            let wtf = Transform::from_row(sx, 0.0, 0.0, sy, -(sx_px as f32), -(sy_px as f32));
-                                            wtmp.draw_pixmap(0, 0, wall.as_ref(), &paint, wtf, None);
-                                            if let Some(mask) = cached_rounded_mask(pw, ph, rad) {
-                                                apply_mask_inplace(&mut wtmp, &mask);
-                                            }
-                                            cpm.draw_pixmap(pad, pad, wtmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-                                            return_scratch(wtmp);
-                                        }
-                                    }
-                                    // 3) Tint vertical gradient fill (top → bottom)
-                                    let mut paint = Paint::default();
-                                    paint.anti_alias = true;
-                                    let gstops = vec![
-                                        GradientStop::new(0.0, sk_col(*tint_top)),
-                                        GradientStop::new(1.0, sk_col(*tint_bot)),
-                                    ];
-                                    if let Some(shader) = tiny_skia::LinearGradient::new(
-                                        Point::from_xy(0.0, 0.0),
-                                        Point::from_xy(0.0, ph as f32),
-                                        gstops,
-                                        SpreadMode::Pad,
-                                        Transform::identity(),
-                                    ) {
-                                        paint.shader = shader;
-                                    } else {
-                                        paint.set_color(sk_col(*tint_top));
-                                    }
-                                    cpm.fill_path(&path, &paint, FillRule::Winding, body_tf, None);
-                                    // 4) Luminous specular top glass sheen
-                                    if !*solid {
-                                        let sheen_stops = vec![
-                                            GradientStop::new(0.0, sk_col(Color::WHITE.alpha(0.12))),
-                                            GradientStop::new(0.32, sk_col(Color::WHITE.alpha(0.0))),
+                                    if let Some(rp) = icons::rounded_rect(0.5, 0.5, (pw as f32 - 1.0).max(0.0), (ph as f32 - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
+                                        let mut rpaint = Paint::default();
+                                        let rim_stops = vec![
+                                            GradientStop::new(0.0, sk_col(rim.alpha((rim.a * 1.45).min(0.65)))),
+                                            GradientStop::new(0.35, sk_col(*rim)),
+                                            GradientStop::new(1.0, sk_col(rim.alpha(rim.a * 0.8))),
                                         ];
                                         if let Some(shader) = tiny_skia::LinearGradient::new(
                                             Point::from_xy(0.0, 0.0),
                                             Point::from_xy(0.0, ph as f32),
-                                            sheen_stops,
+                                            rim_stops,
                                             SpreadMode::Pad,
                                             Transform::identity(),
                                         ) {
-                                            let mut sp = Paint::default();
-                                            sp.shader = shader;
-                                            sp.anti_alias = true;
-                                            cpm.fill_path(&path, &sp, FillRule::Winding, body_tf, None);
+                                            rpaint.shader = shader;
+                                        } else {
+                                            rpaint.set_color(sk_col(*rim));
                                         }
-                                    }
-                                    // 5) 1px crisp rim border with subtle brighter top edge
-                                    if rim.a > 0.005 {
-                                        if let Some(rp) = icons::rounded_rect(0.5, 0.5, (pw as f32 - 1.0).max(0.0), (ph as f32 - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
-                                            let mut rpaint = Paint::default();
-                                            let rim_stops = vec![
-                                                GradientStop::new(0.0, sk_col(rim.alpha((rim.a * 1.45).min(0.65)))),
-                                                GradientStop::new(0.35, sk_col(*rim)),
-                                                GradientStop::new(1.0, sk_col(rim.alpha(rim.a * 0.8))),
-                                            ];
-                                            if let Some(shader) = tiny_skia::LinearGradient::new(
-                                                Point::from_xy(0.0, 0.0),
-                                                Point::from_xy(0.0, ph as f32),
-                                                rim_stops,
-                                                SpreadMode::Pad,
-                                                Transform::identity(),
-                                            ) {
-                                                rpaint.shader = shader;
-                                            } else {
-                                                rpaint.set_color(sk_col(*rim));
-                                            }
-                                            rpaint.anti_alias = true;
-                                            cpm.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, body_tf, None);
-                                        }
+                                        rpaint.anti_alias = true;
+                                        cpm.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, body_tf, None);
                                     }
                                 }
                                 *cache_slot = Some(GlassCache { key, pad, pm: cpm });
                             }
                         }
                         if let Some(cached) = cache_slot.as_ref() {
-                            let unscaled = (tf.sx - 1.0).abs() < 1e-3
-                                && (tf.sy - 1.0).abs() < 1e-3
-                                && tf.kx.abs() < 1e-4
-                                && tf.ky.abs() < 1e-4;
-                            if unscaled {
-                                let paint = PixmapPaint { opacity: op, quality: FilterQuality::Nearest, ..Default::default() };
-                                target.draw_pixmap(
-                                    tf.tx.round() as i32 - cached.pad,
-                                    tf.ty.round() as i32 - cached.pad,
-                                    cached.pm.as_ref(),
-                                    &paint,
-                                    Transform::identity(),
-                                    None,
-                                );
-                            } else {
-                                let paint = PixmapPaint { opacity: op, quality: FilterQuality::Bilinear, ..Default::default() };
-                                target.draw_pixmap(
-                                    0,
-                                    0,
-                                    cached.pm.as_ref(),
-                                    &paint,
-                                    tf.pre_translate(-(cached.pad as f32), -(cached.pad as f32)),
-                                    None,
-                                );
-                            }
+                            let draw_tf = tf.pre_translate(-(cached.pad as f32), -(cached.pad as f32));
+                            blit_pixmap_fast(target, cached.pm.as_ref(), draw_tf, op);
                         }
                     }
                 } else {
@@ -1171,9 +1717,10 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                                 let rw = px1 - px0;
                                 let rh = py1 - py0;
                                 if rw > 0 && rh > 0 {
-                                    let mut snap = vec![0u8; rw * rh * 4];
+                                    let sbytes = rw * rh * 4;
+                                    let mut snap = take_scratch_buf(sbytes);
                                     {
-                                        let src = target.data();
+                                        let src = target.as_ref().data();
                                         for yy in 0..rh {
                                             let s_off = ((py0 + yy) * tw + px0) * 4;
                                             let d_off = yy * rw * 4;
@@ -1181,7 +1728,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                                         }
                                     }
                                     effect::blur_region_inplace(
-                                        &mut snap,
+                                        &mut snap[..sbytes],
                                         rw,
                                         rh,
                                         ux0 - px0,
@@ -1190,30 +1737,30 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                                         uy1 - py0,
                                         sigma,
                                     );
-                                    if let Some(mut mask) = tiny_skia::Mask::new(cw, ch) {
-                                        mask.fill_path(&path, FillRule::Winding, true, local_tf);
-                                        let md = mask.data();
-                                        let dst = target.data_mut();
-                                        let cw_u = cw as usize;
-                                        let off_x = ux0 - px0;
-                                        let off_y = uy0 - py0;
-                                        for yy in 0..(ch as usize) {
-                                            for xx in 0..cw_u {
-                                                let m = (md[yy * cw_u + xx] as f32 / 255.0) * op;
-                                                if m <= 0.001 {
-                                                    continue;
-                                                }
-                                                let s_idx = ((off_y + yy) * rw + (off_x + xx)) * 4;
-                                                let d_idx = ((uy0 + yy) * tw + (ux0 + xx)) * 4;
-                                                let inv = 1.0 - m;
-                                                for c in 0..4 {
-                                                    dst[d_idx + c] = (snap[s_idx + c] as f32 * m + dst[d_idx + c] as f32 * inv)
-                                                        .round()
-                                                        .clamp(0.0, 255.0) as u8;
-                                                }
-                                            }
-                                        }
+                                    let cw_u = cw as usize;
+                                    let ch_u = ch as usize;
+                                    let cbytes = cw_u * ch_u * 4;
+                                    let mut wbuf = take_scratch_buf(cbytes);
+                                    let off_x = ux0 - px0;
+                                    let off_y = uy0 - py0;
+                                    for yy in 0..ch_u {
+                                        let s_off = ((off_y + yy) * rw + off_x) * 4;
+                                        let d_off = yy * cw_u * 4;
+                                        wbuf[d_off..d_off + cw_u * 4].copy_from_slice(&snap[s_off..s_off + cw_u * 4]);
                                     }
+                                    return_scratch_buf(snap);
+                                    if let Some(mut wtmp) = PixmapMut::from_bytes(&mut wbuf[..cbytes], cw, ch) {
+                                        if local_tf.kx.abs() <= 1e-4 && local_tf.ky.abs() <= 1e-4 {
+                                            let rr = rad * (local_tf.sx.abs() + local_tf.sy.abs()) * 0.5;
+                                            clip_rounded_rect_inplace(&mut wtmp, local_tf.tx, local_tf.ty, w * local_tf.sx, h * local_tf.sy, rr);
+                                        } else if let Some(mut mask) = tiny_skia::Mask::new(cw, ch) {
+                                            mask.fill_path(&path, FillRule::Winding, true, local_tf);
+                                            apply_mask_inplace(&mut wtmp, &mask);
+                                        }
+                                        let bpaint = PixmapPaint { opacity: op, quality: FilterQuality::Nearest, ..Default::default() };
+                                        target.draw_pixmap(bx0, by0, wtmp.as_ref(), &bpaint, Transform::identity(), None);
+                                    }
+                                    return_scratch_buf(wbuf);
                                 }
                             }
                         }
@@ -1319,27 +1866,31 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
             if cw == 0 || ch == 0 {
                 return;
             }
-            let Some(mut tmp) = take_scratch(cw, ch) else { return };
-            let local_tf = tf.post_translate(-bx0 as f32, -by0 as f32);
-            let child_ctx = RenderCtx { ox: ctx.ox + bx0 as f32, oy: ctx.oy + by0 as f32, ..ctx };
-            for c in &kids {
-                render_node(c, &mut tmp, bg_wall, now, local_tf, op, child_ctx, node_animating);
-            }
-            if fade_top > 0.5 || fade_bottom > 0.5 {
-                apply_edge_fade_inplace(&mut tmp, fade_top, fade_bottom);
-            }
-            if rad > 0.5 || tf.kx.abs() > 1e-4 || tf.ky.abs() > 1e-4 {
-                let simple = (local_tf.sx - 1.0).abs() < 1e-3
-                    && (local_tf.sy - 1.0).abs() < 1e-3
-                    && local_tf.kx.abs() < 1e-4
-                    && local_tf.ky.abs() < 1e-4
-                    && local_tf.tx.abs() < 0.5
-                    && local_tf.ty.abs() < 0.5
-                    && (w - cw as f32).abs() < 1.0
-                    && (h - ch as f32).abs() < 1.0;
-                if simple {
-                    if let Some(mask) = cached_rounded_mask(cw, ch, rad) {
-                        apply_mask_inplace(&mut tmp, &mask);
+            let cbytes = (cw as usize) * (ch as usize) * 4;
+            let mut tbuf = take_scratch_buf(cbytes);
+            if let Some(mut tmp) = PixmapMut::from_bytes(&mut tbuf[..cbytes], cw, ch) {
+                let local_tf = tf.post_translate(-bx0 as f32, -by0 as f32);
+                let child_ctx = RenderCtx { ox: ctx.ox + bx0 as f32, oy: ctx.oy + by0 as f32, ..ctx };
+                for c in &kids {
+                    render_node(c, &mut tmp, bg_wall, now, local_tf, op, child_ctx, node_animating);
+                }
+                if fade_top > 0.5 || fade_bottom > 0.5 {
+                    apply_edge_fade_inplace(&mut tmp, fade_top, fade_bottom);
+                }
+                let axis_aligned = local_tf.kx.abs() <= 1e-4 && local_tf.ky.abs() <= 1e-4;
+                if axis_aligned {
+                    let rx = local_tf.tx;
+                    let ry = local_tf.ty;
+                    let rw = w * local_tf.sx;
+                    let rh = h * local_tf.sy;
+                    let rr = rad * (local_tf.sx.abs() + local_tf.sy.abs()) * 0.5;
+                    let needs_clip = rr > 0.5
+                        || rx > 0.01
+                        || ry > 0.01
+                        || rx + rw < (cw as f32) - 0.01
+                        || ry + rh < (ch as f32) - 0.01;
+                    if needs_clip {
+                        clip_rounded_rect_inplace(&mut tmp, rx, ry, rw, rh, rr);
                     }
                 } else if let Some(mut mask) = tiny_skia::Mask::new(cw, ch) {
                     if let Some(path) = icons::rounded_rect(0.0, 0.0, w, h, rad) {
@@ -1347,9 +1898,9 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                     }
                     apply_mask_inplace(&mut tmp, &mask);
                 }
+                blit_premul_1to1(target, tmp.as_ref(), bx0, by0, 255);
             }
-            target.draw_pixmap(bx0, by0, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            return_scratch(tmp);
+            return_scratch_buf(tbuf);
         }
     }
 }
@@ -1494,12 +2045,165 @@ mod tests {
     fn soft_edge_fade_attenuates_top_and_bottom() {
         let mut pm = Pixmap::new(10, 40).unwrap();
         pm.fill(tiny_skia::Color::WHITE);
-        apply_edge_fade_inplace(&mut pm, 10.0, 10.0);
+        let mut mut_pm = pm.as_mut();
+        apply_edge_fade_inplace(&mut mut_pm, 10.0, 10.0);
         let d = pm.data();
         let alpha_at = |y: usize| d[(y * 10 + 5) * 4 + 3];
         assert!(alpha_at(0) < 40, "top edge should be faded, got {}", alpha_at(0));
         assert_eq!(alpha_at(20), 255, "middle should stay opaque");
         assert!(alpha_at(39) < 40, "bottom edge should be faded, got {}", alpha_at(39));
+    }
+
+    #[test]
+    fn clip_rounded_rect_clips_corners_and_preserves_interior() {
+        let mut pm = Pixmap::new(120, 48).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        let mut mut_pm = pm.as_mut();
+        clip_rounded_rect_inplace(&mut mut_pm, 0.0, 0.0, 120.0, 48.0, 22.0);
+        let d = pm.data();
+        let a = |x: usize, y: usize| d[(y * 120 + x) * 4 + 3];
+        // Extreme outer corners must be fully transparent.
+        assert_eq!(a(0, 0), 0);
+        assert_eq!(a(119, 0), 0);
+        assert_eq!(a(0, 47), 0);
+        assert_eq!(a(119, 47), 0);
+        // Interior and straight edges must stay opaque.
+        assert_eq!(a(60, 24), 255);
+        assert_eq!(a(60, 0), 255);
+        assert_eq!(a(0, 24), 255);
+        // Corner arc boundary (~22px from (22, 22)) must be smoothly anti-aliased.
+        let arc_a = a(6, 6);
+        assert!(arc_a > 0 && arc_a < 255, "expected AA corner alpha at (6,6), got {arc_a}");
+    }
+
+    #[test]
+    fn animated_dock_and_panel_perf_is_fast() {
+        let gfx = Gfx::new().expect("gfx");
+        let pal = Palette::new(true, smooth_shapes::color::rgb(0x3584e4), 1.0);
+        let style = GlassStyle::new(&gfx, Backdrop::Wallpaper, 1.0, 1.0).expect("style");
+        let mut wall_px = vec![0u8; 480 * 270 * 4];
+        for px in wall_px.chunks_exact_mut(4) {
+            px.copy_from_slice(&[90, 60, 40, 255]);
+        }
+        let wall = Bitmap::new(480, 270, wall_px);
+
+        // 1) 8-island dock reveal (Carrier::enter) mid-flight benchmark
+        let dock_root = Visual::new();
+        let mut carriers = vec![];
+        let mut x = 360.0f32;
+        for i in 0..8 {
+            let w = if i == 4 { 260.0 } else { 110.0 };
+            let glass = Glass::new(&gfx, (1920.0, 1080.0)).expect("glass");
+            glass.style(&style, &pal).expect("style");
+            glass.set_anchor(0.5, 1.0).expect("anchor");
+            glass.show().expect("show");
+            glass.move_to(Shape { rect: rect(x, 1010.0, w, 48.0), radius: 22.0 }, None).expect("move");
+            let layer = gfx.layer().expect("layer");
+            layer
+                .paint(w, 48.0, 1.0, |p| {
+                    p.fill(rect(12.0, 12.0, w - 24.0, 24.0), 6.0, Color::WHITE.alpha(0.3));
+                })
+                .expect("paint");
+            glass.content.add_top(&layer.visual);
+            let carrier = crate::play::Carrier::new(&gfx, &glass).expect("carrier");
+            dock_root.add_top(&carrier.visual);
+            carriers.push(carrier);
+            x += w + 10.0;
+        }
+        // Warm cache at rest
+        let t_rest = Instant::now();
+        let rest_bounds = visible_bounds(&dock_root, 1920, 1080, t_rest).expect("bounds");
+        composite_region_rgba_with(&dock_root, 1920, 1080, rest_bounds, Some(&wall), &[], t_rest, |rgba| {
+            assert!(!rgba.is_empty());
+        });
+        // Trigger Carrier::enter reveal wave from bottom
+        for c in &carriers {
+            c.stow().expect("stow");
+            c.enter(
+                crate::play::Away { x: 0.0, y: 76.0, scale: 0.66 },
+                Some(Spring::new(22.0, 0.72)),
+                Duration::ZERO,
+                Duration::from_millis(120),
+            )
+            .expect("enter");
+        }
+        let t_anim_start = Instant::now();
+        let mut frames = 0usize;
+        let t_bench = Instant::now();
+        for f in 1..=20 {
+            let sample_t = t_anim_start + Duration::from_millis(f * 12);
+            if let Some(b) = visible_bounds(&dock_root, 1920, 1080, sample_t) {
+                composite_region_rgba_with(&dock_root, 1920, 1080, b, Some(&wall), &[], sample_t, |rgba| {
+                    assert!(!rgba.is_empty());
+                });
+                frames += 1;
+            }
+        }
+        let dock_anim_ms = t_bench.elapsed().as_secs_f64() * 1000.0 / frames.max(1) as f64;
+
+        // 2) Large Settings-sized panel (874 × 644): cold first bake + pop_in frames + shape morph frames
+        let panel_root = Visual::new();
+        let panel = Glass::new(&gfx, (1920.0, 1080.0)).expect("panel");
+        panel.style(&style, &pal).expect("style");
+        panel.show().expect("show");
+        panel.move_to(Shape { rect: rect(520.0, 210.0, 874.0, 644.0), radius: 20.0 }, None).expect("move");
+        let player = gfx.layer().expect("layer");
+        // Simulate realistic Settings/Home panel UI layer (sidebar + card rows, ~35% filled)
+        player
+            .paint(874.0, 644.0, 1.0, |p| {
+                p.fill(rect(16.0, 16.0, 200.0, 612.0), 12.0, Color::WHITE.alpha(0.06));
+                for row in 0..7 {
+                    p.fill(rect(236.0, 60.0 + row as f32 * 76.0, 614.0, 56.0), 12.0, Color::WHITE.alpha(0.08));
+                }
+            })
+            .expect("paint");
+        panel.content.add_top(&player.visual);
+        panel_root.add_top(&panel.root);
+
+        panel.pop_in((0.5, 0.5), Duration::from_millis(180)).expect("pop_in");
+        let t_pop = Instant::now();
+        let b0 = visible_bounds(&panel_root, 1920, 1080, t_pop + Duration::from_millis(16)).expect("b0");
+        let t_cold = Instant::now();
+        composite_region_rgba_with(&panel_root, 1920, 1080, b0, Some(&wall), &[], t_pop + Duration::from_millis(16), |rgba| {
+            assert!(!rgba.is_empty());
+        });
+        let panel_cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let t_pop_bench = Instant::now();
+        for f in 2..=16 {
+            let st = t_pop + Duration::from_millis(f * 16);
+            let b = visible_bounds(&panel_root, 1920, 1080, st).expect("b");
+            composite_region_rgba_with(&panel_root, 1920, 1080, b, Some(&wall), &[], st, |rgba| {
+                assert!(!rgba.is_empty());
+            });
+        }
+        let panel_pop_ms = t_pop_bench.elapsed().as_secs_f64() * 1000.0 / 15.0;
+
+        // Shape morph (Pill -> Home 874 × 644)
+        panel.move_to(Shape { rect: rect(780.0, 1010.0, 260.0, 48.0), radius: 22.0 }, None).expect("pill");
+        panel
+            .move_to(Shape { rect: rect(520.0, 380.0, 874.0, 620.0), radius: 22.0 }, Some(Spring::new(22.0, 0.76)))
+            .expect("morph");
+        let t_morph = Instant::now();
+        let t_morph_bench = Instant::now();
+        for f in 1..=15 {
+            let st = t_morph + Duration::from_millis(f * 16);
+            let b = visible_bounds(&panel_root, 1920, 1080, st).expect("bm");
+            composite_region_rgba_with(&panel_root, 1920, 1080, b, Some(&wall), &[], st, |rgba| {
+                assert!(!rgba.is_empty());
+            });
+        }
+        let panel_morph_ms = t_morph_bench.elapsed().as_secs_f64() * 1000.0 / 15.0;
+
+        eprintln!(
+            "perf: dock_reveal={dock_anim_ms:.2} ms | panel_cold={panel_cold_ms:.2} ms | panel_pop_in={panel_pop_ms:.2} ms | panel_morph={panel_morph_ms:.2} ms"
+        );
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(dock_anim_ms < 4.0, "expected dock reveal < 4.0 ms, got {dock_anim_ms:.2} ms");
+            assert!(panel_pop_ms < 8.0, "expected 874x644 pop_in < 8.0 ms, got {panel_pop_ms:.2} ms");
+            assert!(panel_morph_ms < 8.0, "expected 874x644 morph < 8.0 ms, got {panel_morph_ms:.2} ms");
+        }
     }
 
     #[test]
