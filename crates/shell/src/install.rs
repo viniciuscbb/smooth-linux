@@ -57,7 +57,11 @@ pub fn install() -> Done {
         }
         smooth_platform::apps::write_link(&app, &dst.to_string_lossy(), "", "Smooth floating bar and shell")?;
     }
+    smooth_platform::taskbar::install_hide_panel_extension();
     println!("Installed Smooth to {}", dst.display());
+    if !smooth_platform::taskbar::hide_panel_loaded() {
+        println!("Note: To hide the GNOME top bar automatically, reload GNOME Shell once (Alt+F2 -> type r -> Enter) or log out and back in.");
+    }
     Ok(())
 }
 
@@ -65,6 +69,7 @@ pub fn refresh() {}
 
 pub fn uninstall() -> Done {
     smooth_platform::taskbar::restore();
+    smooth_platform::taskbar::remove_hide_panel_extension();
     for p in [autostart_path(), app_path(), bin_path()].into_iter().flatten() {
         if p.exists() {
             let _ = std::fs::remove_file(&p);

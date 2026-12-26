@@ -406,17 +406,25 @@ pub fn watch(post: Post<Change>) {
         let Some((conn, root)) = connect() else { return };
         let client_list = atom(&conn, b"_NET_CLIENT_LIST").unwrap_or(0);
         let active_win = atom(&conn, b"_NET_ACTIVE_WINDOW").unwrap_or(0);
-        let _ = conn.change_window_attributes(root, &xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE));
+        let _ = conn.change_window_attributes(
+            root,
+            &xproto::ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
+        );
         let _ = conn.flush();
         while let Ok(ev) = conn.wait_for_event() {
-            if let x11rb::protocol::Event::PropertyNotify(p) = ev {
-                if p.state == Property::NEW_VALUE {
+            match ev {
+                x11rb::protocol::Event::PropertyNotify(p) if p.state == Property::NEW_VALUE => {
                     if p.atom == client_list {
                         post(Change::List);
                     } else if p.atom == active_win {
                         post(Change::Foreground);
                     }
                 }
+                x11rb::protocol::Event::ConfigureNotify(_) if FOLLOW.load(std::sync::atomic::Ordering::Relaxed) => {
+                    post(Change::Moved);
+                }
+                _ => {}
             }
         }
     });
