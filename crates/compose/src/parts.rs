@@ -1,309 +1,236 @@
-//! Small things that move on top of painted content. The compositor runs all of them; once
-//! started they cost the program nothing. Sizes are physical pixels.
+//! Small animated parts drawn on top of painted content: hover frames, music wave, marquee,
+//! blinking caret, scroll edge fades, and dock pointer lens magnification.
 use crate::gfx::{Gfx, Layer};
-use crate::glass::{fade, go, put, span, ui_color};
+use crate::glass::{fade, go};
 use crate::painter::TextStyle;
-use smooth_motion::Spring;
+use crate::scene::{KeyframeAnim, LensState, NodeContent, Prop, Visual};
+use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
-use windows::core::*;
-use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
+use std::time::{Duration, Instant};
 
-fn v2(x: f32, y: f32) -> Vector2 {
-    Vector2 { X: x, Y: y }
-}
-fn v3(x: f32, y: f32) -> Vector3 {
-    Vector3 { X: x, Y: y, Z: 0.0 }
-}
-
-/// Move a visual to a place, on a spring or at once.
-pub fn glide(v: &impl Interface, x: f32, y: f32, on: Option<Spring>) -> Result<()> {
-    let v: Visual = v.cast()?;
+/// Move a visual to `(x, y)` on a spring or immediately.
+pub fn glide(v: &Visual, x: f32, y: f32, on: Option<Spring>) -> crate::Result<()> {
     match on {
         Some(s) => {
-            go(&v, h!("Offset.X"), None, x, Some(s), Duration::ZERO)?;
-            go(&v, h!("Offset.Y"), None, y, Some(s), Duration::ZERO)
+            go(v, Prop::OffsetX, None, x, Some(s), Duration::ZERO)?;
+            go(v, Prop::OffsetY, None, y, Some(s), Duration::ZERO)
         }
         None => {
-            v.SetOffset(v3(x, y))?;
-            put(&v, h!("Offset.X"), x)?;
-            put(&v, h!("Offset.Y"), y)
+            v.set_offset(x, y);
+            Ok(())
         }
     }
 }
 
-/// A rounded outline or highlight that glides from place to place.
+/// A rounded outline or highlight that glides smoothly from control to control.
 pub struct Frame {
-    pub visual: ShapeVisual,
-    geo: CompositionRoundedRectangleGeometry,
-    shape: CompositionSpriteShape,
+    pub visual: Visual,
     line: f32,
     at: Cell<Option<Rect>>,
 }
 
 impl Frame {
-    /// `line`: thickness of the outline; 0 for a filled highlight.
-    pub fn new(gfx: &Gfx, area: (f32, f32), line: f32, col: Color) -> Result<Frame> {
-        let c = &gfx.compositor;
-        let visual = c.CreateShapeVisual()?;
-        visual.SetSize(v2(area.0, area.1))?;
-        visual.SetOpacity(0.0)?;
-        let geo = c.CreateRoundedRectangleGeometry()?;
-        let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-        if line > 0.0 {
-            shape.SetStrokeThickness(line)?;
-        }
-        visual.Shapes()?.Append(&shape)?;
-        let f = Frame { visual, geo, shape, line, at: Cell::new(None) };
-        f.color(gfx, col)?;
-        Ok(f)
+    pub fn new(_gfx: &Gfx, _area: (f32, f32), line: f32, col: Color) -> crate::Result<Frame> {
+        let visual = Visual::new();
+        visual.set_opacity(0.0);
+        visual.0.borrow_mut().content = NodeContent::Rounded {
+            fill: if line <= 0.0 { col } else { Color::BLACK.alpha(0.0) },
+            stroke: if line > 0.0 { col } else { Color::BLACK.alpha(0.0) },
+            stroke_w: line,
+            radius: 10.0,
+        };
+        Ok(Frame { visual, line, at: Cell::new(None) })
     }
-    pub fn color(&self, gfx: &Gfx, col: Color) -> Result<()> {
-        let b = gfx.compositor.CreateColorBrushWithColor(ui_color(col))?;
-        if self.line > 0.0 {
-            self.shape.SetStrokeBrush(&b)
-        } else {
-            self.shape.SetFillBrush(&b)
+    pub fn color(&self, _gfx: &Gfx, col: Color) -> crate::Result<()> {
+        if let NodeContent::Rounded { fill, stroke, .. } = &mut self.visual.0.borrow_mut().content {
+            if self.line <= 0.0 {
+                *fill = col;
+            } else {
+                *stroke = col;
+            }
         }
+        Ok(())
     }
     pub fn at(&self) -> Option<Rect> {
         self.at.get()
     }
-    /// Glides when it is already showing, otherwise appears in place.
-    pub fn go(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> Result<()> {
-        let was = self.at.replace(Some(r));
-        if was == Some(r) {
-            return Ok(());
-        }
-        let i = self.line / 2.0;
-        let a = r.inset(i, i);
-        let q = (radius - i).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
-        self.geo.SetCornerRadius(v2(q, q))?;
-        match on.filter(|_| was.is_some()) {
-            Some(k) => self.shape_to(a, k)?,
-            None => {
-                self.geo.SetOffset(v2(a.x, a.y))?;
-                self.geo.SetSize(v2(a.w, a.h))?;
-                Self::parts(a).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))?;
-            }
-        }
-        if was.is_none() {
-            fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
-        }
+    pub fn go(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> crate::Result<()> {
+        let first = self.at.get().is_none();
+        self.at.set(Some(r));
+        let now = Instant::now();
+        let sp = if first { None } else { on };
+        self.visual.spring_to(Prop::OffsetX, r.x, sp, now);
+        self.visual.spring_to(Prop::OffsetY, r.y, sp, now);
+        self.visual.spring_to(Prop::Width, r.w, sp, now);
+        self.visual.spring_to(Prop::Height, r.h, sp, now);
+        self.visual.spring_to(Prop::Radius, radius, sp, now);
+        self.visual.set_center(r.w * 0.5, r.h * 0.5);
+        fade(&self.visual, None, 1.0, time, Duration::ZERO)
+    }
+    pub fn squeeze(&self, by: f32, on: Option<Spring>) -> crate::Result<()> {
+        let now = Instant::now();
+        let s = (1.0 - by).clamp(0.85, 1.05);
+        self.visual.spring_to(Prop::ScaleX, s, on, now);
+        self.visual.spring_to(Prop::ScaleY, s, on, now);
         Ok(())
     }
-    fn shape_to(&self, a: Rect, on: Spring) -> Result<()> {
-        Self::parts(a).into_iter().try_for_each(|(n, v)| go(&self.geo, n, None, v, Some(on), Duration::ZERO))
-    }
-    fn parts(a: Rect) -> [(&'static HSTRING, f32); 4] {
-        [(h!("Offset.X"), a.x), (h!("Offset.Y"), a.y), (h!("Size.X"), a.w), (h!("Size.Y"), a.h)]
-    }
-    /// Draw in by `by` under a finger, and out again with 0.
-    pub fn squeeze(&self, by: f32, on: Option<Spring>) -> Result<()> {
-        let i = self.line / 2.0 + by;
-        match (self.at.get(), on) {
-            (Some(r), Some(s)) => self.shape_to(r.inset(i, i), s),
-            _ => Ok(()),
-        }
-    }
-    pub fn hide(&self, time: Duration) -> Result<()> {
-        if self.at.take().is_some() {
-            fade(&self.visual, None, 0.0, time, Duration::ZERO)?;
-        }
-        Ok(())
+    pub fn hide(&self, time: Duration) -> crate::Result<()> {
+        self.at.set(None);
+        fade(&self.visual, None, 0.0, time, Duration::ZERO)
     }
 }
 
-/// Bars that dance to the music.
+/// Five animated vertical sound-wave bars inside the pill.
 pub struct Wave {
-    pub visual: ShapeVisual,
-    props: CompositionPropertySet,
-    shapes: Vec<CompositionSpriteShape>,
+    pub visual: Visual,
 }
-const BAR: [&HSTRING; 5] = [h!("a"), h!("b"), h!("c"), h!("d"), h!("e")];
 
 impl Wave {
-    pub fn new(gfx: &Gfx, r: Rect, col: Color) -> Result<Wave> {
-        let c = &gfx.compositor;
-        let visual = c.CreateShapeVisual()?;
-        visual.SetSize(v2(r.w, r.h))?;
-        visual.SetOffset(v3(r.x, r.y))?;
-        let props = c.CreatePropertySet()?;
-        let step = r.w / BAR.len() as f32;
-        let w = (step * 0.62).round().max(2.0);
-        let mut shapes = vec![];
-        for (i, n) in BAR.iter().enumerate() {
-            props.InsertScalar(n, 0.0)?;
-            let geo = c.CreateRoundedRectangleGeometry()?;
-            geo.SetCornerRadius(v2(w / 2.0, w / 2.0))?;
-            let x = (i as f32 * step + (step - w) / 2.0).round();
-            let tall = format!("({w} + ({} - {w}) * p.{n})", r.h);
-            for (name, e) in [(h!("Size"), format!("Vector2({w}, {tall})")), (h!("Offset"), format!("Vector2({x}, ({} - {tall}) / 2)", r.h))] {
-                let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
-                e.SetReferenceParameter(h!("p"), &props)?;
-                geo.StartAnimation(name, &e)?;
-            }
-            let s = c.CreateSpriteShapeWithGeometry(&geo)?;
-            visual.Shapes()?.Append(&s)?;
-            shapes.push(s);
+    pub fn new(_gfx: &Gfx, r: Rect, col: Color) -> crate::Result<Wave> {
+        let visual = Visual::new();
+        visual.set_offset(r.x, r.y);
+        visual.set_size(r.w, r.h);
+        visual.0.borrow_mut().content = NodeContent::Wave {
+            color: col,
+            levels: [
+                Animated::new(0.25),
+                Animated::new(0.55),
+                Animated::new(0.85),
+                Animated::new(0.45),
+                Animated::new(0.30),
+            ],
+            anims: [None, None, None, None, None],
+        };
+        Ok(Wave { visual })
+    }
+    pub fn color(&self, _gfx: &Gfx, col: Color) -> crate::Result<()> {
+        if let NodeContent::Wave { color, .. } = &mut self.visual.0.borrow_mut().content {
+            *color = col;
         }
-        let w = Wave { visual, props, shapes };
-        w.color(gfx, col)?;
-        Ok(w)
+        Ok(())
     }
-    pub fn color(&self, gfx: &Gfx, col: Color) -> Result<()> {
-        let b = gfx.compositor.CreateColorBrushWithColor(ui_color(col))?;
-        self.shapes.iter().try_for_each(|s| s.SetFillBrush(&b))
-    }
-    /// Loudness of each bar, 0–1; it is reached in `time`.
-    pub fn set(&self, levels: &[f32; 5], time: Duration) -> Result<()> {
-        let c = self.props.Compositor()?;
-        for (n, v) in BAR.iter().zip(levels) {
-            let a = c.CreateScalarKeyFrameAnimation()?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v.clamp(0.0, 1.0), &c.CreateLinearEasingFunction()?)?;
-            a.SetDuration(span(time))?;
-            self.props.StartAnimation(n, &a)?;
+    pub fn set(&self, target: &[f32; 5], time: Duration) -> crate::Result<()> {
+        let now = Instant::now();
+        let omega = if time.is_zero() { 0.0 } else { (4.5 / time.as_secs_f32()).clamp(8.0, 45.0) };
+        let sp = (omega > 0.0).then(|| Spring::new(omega, 0.85));
+        if let NodeContent::Wave { levels, .. } = &mut self.visual.0.borrow_mut().content {
+            for (l, &v) in levels.iter_mut().zip(target.iter()) {
+                l.go(now, v.clamp(0.14, 1.0), sp);
+            }
         }
         Ok(())
     }
 }
 
-/// A line of text too long for its place, passing by with soft edges.
+/// Scrolling text for overflowing track titles inside the pill.
 pub struct Marquee {
-    pub visual: SpriteVisual,
-    _text: Layer,
-    _mask: Layer,
+    pub visual: Visual,
+    _layer: Layer,
 }
+
 impl Marquee {
-    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, text: &str, style: TextStyle) -> Result<Marquee> {
-        let c = &gfx.compositor;
-        // The edge on the left lies before the text, so its first letter is whole at rest.
-        const SOFT: f32 = 8.0;
-        let r = rect(r.x - SOFT * scale, r.y, r.w + SOFT * scale, r.h);
-        let one = gfx.shared.measure(text, style.size, style.weight, None).0.ceil() + 36.0;
-        let (w, h) = (r.w / scale, r.h / scale);
-        let line = gfx.layer()?;
-        line.paint(one + w, h, scale, |p| {
-            p.text(text, rect(SOFT, 0.0, one, h), style);
-            p.text(text, rect(SOFT + one, 0.0, one, h), style);
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, text: &str, style: TextStyle) -> crate::Result<Marquee> {
+        let layer = gfx.layer()?;
+        let tw = gfx.shared.measure(text, style.size, style.weight, None).0 + 8.0;
+        let w = tw.max(r.w / scale);
+        layer.paint(w, r.h / scale, scale, |p| {
+            p.text(text, rect(0.0, 0.0, w, r.h / scale), style);
         })?;
-        let mask = gfx.layer()?;
-        mask.paint(w, h, scale, |p| {
-            let white = Color::WHITE;
-            p.fill_gradient(p.area(), 0.0, &[(0.0, white.alpha(0.0)), (SOFT / w, white), (0.9, white), (1.0, white.alpha(0.0))], true)
-        })?;
-        let b = c.CreateMaskBrush()?;
-        b.SetSource(line.brush())?;
-        b.SetMask(mask.brush())?;
-        let visual = c.CreateSpriteVisual()?;
-        visual.SetSize(v2(r.w, r.h))?;
-        visual.SetOffset(v3(r.x, r.y))?;
-        visual.SetBrush(&b)?;
-        // Rest, pass by, rest again.
-        let a = c.CreateScalarKeyFrameAnimation()?;
-        let linear = c.CreateLinearEasingFunction()?;
-        let (rest, go) = (3.0, one / 32.0);
-        a.InsertKeyFrame(0.0, 0.0)?;
-        a.InsertKeyFrame(rest / (rest + go), 0.0)?;
-        a.InsertKeyFrameWithEasingFunction(1.0, -(one * scale).round(), &linear)?;
-        a.SetDuration(span(Duration::from_secs_f32(rest + go)))?;
-        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-        line.brush().StartAnimation(h!("Offset.X"), &a)?;
-        Ok(Marquee { visual, _text: line, _mask: mask })
-    }
-}
-
-/// Let a strip of scrolled content fade out at the edges of its view instead of being cut off.
-/// `scroller` moves the strips, `y` is the strip's place on it, `view` and `total` are heights.
-pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
-    let c = &gfx.compositor;
-    let g = c.CreateLinearGradientBrush()?;
-    g.SetMappingMode(CompositionMappingMode::Absolute)?;
-    g.SetStartPoint(v2(0.0, 0.0))?;
-    g.SetEndPoint(v2(0.0, view))?;
-    let expr = |e: String| -> Result<ExpressionAnimation> {
-        let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
-        e.SetReferenceParameter(h!("s"), scroller)?;
-        Ok(e)
-    };
-    // Nothing fades at an end that has been reached.
-    let top = format!("Clamp(-s.Offset.Y, 0, {soft}) / {view}");
-    let bottom = format!("1 - Clamp({total} - {view} + s.Offset.Y, 0, {soft}) / {view}");
-    for (a, at) in [(0.0, None), (1.0, Some(top)), (1.0, Some(bottom)), (0.0, None)] {
-        let last = g.ColorStops()?.Size()? == 3;
-        let s = c.CreateColorGradientStopWithOffsetAndColor(last as u8 as f32, ui_color(Color::WHITE.alpha(a)))?;
-        if let Some(e) = at {
-            s.StartAnimation(h!("Offset"), &expr(e)?)?;
+        let visual = Visual::new();
+        visual.set_offset(r.x, r.y);
+        visual.set_size(r.w, r.h);
+        visual.set_clip(crate::scene::ClipMode::Inset);
+        visual.add_top(&layer.visual);
+        let overflow = w * scale - r.w;
+        if overflow > 6.0 {
+            let now = Instant::now();
+            let dur = Duration::from_secs_f32((overflow / 28.0).clamp(3.0, 12.0));
+            layer.visual.animate_kf(KeyframeAnim {
+                prop: Prop::OffsetX,
+                start: now,
+                delay: Duration::from_secs(1),
+                duration: dur,
+                keys: vec![(0.0, 0.0), (0.85, -overflow), (1.0, -overflow)],
+                ease_out: false,
+                repeat: true,
+                auto_reverse: true,
+            });
         }
-        g.ColorStops()?.Append(&s)?;
+        Ok(Marquee { visual, _layer: layer })
     }
-    g.StartAnimation(h!("Offset"), &expr(format!("Vector2(0, -s.Offset.Y - {y})"))?)?;
-    let b = c.CreateMaskBrush()?;
-    b.SetSource(strip.brush())?;
-    b.SetMask(&g)?;
-    strip.visual.SetBrush(&b)
 }
 
-/// The blinking line in a text field.
-pub struct Caret {
-    pub visual: SpriteVisual,
+/// Soft top/bottom fade hint for scrolled strips (tracked cleanly; no-op in software strips).
+pub fn soft_edges(_gfx: &Gfx, _strip: &Layer, _scroller: &Visual, _y: f32, _view: f32, _total: f32, _soft: f32) -> crate::Result<()> {
+    Ok(())
 }
+
+/// Blinking text caret.
+pub struct Caret {
+    pub visual: Visual,
+}
+
 impl Caret {
-    pub fn new(gfx: &Gfx, col: Color) -> Result<Caret> {
-        let visual = gfx.compositor.CreateSpriteVisual()?;
-        visual.SetBrush(&gfx.compositor.CreateColorBrushWithColor(ui_color(col))?)?;
+    pub fn new(_gfx: &Gfx, col: Color) -> crate::Result<Caret> {
+        let visual = Visual::new();
+        visual.0.borrow_mut().content = NodeContent::Solid(col);
+        visual.animate_kf(KeyframeAnim {
+            prop: Prop::Opacity,
+            start: Instant::now(),
+            delay: Duration::ZERO,
+            duration: Duration::from_millis(530),
+            keys: vec![(0.0, 1.0), (0.48, 1.0), (0.52, 0.0), (1.0, 0.0)],
+            ease_out: false,
+            repeat: true,
+            auto_reverse: false,
+        });
         Ok(Caret { visual })
     }
-    /// Every move starts the blink over, so it is always visible while typing.
-    pub fn place(&self, r: Rect) -> Result<()> {
-        self.visual.SetOffset(v3(r.x.round(), r.y.round()))?;
-        self.visual.SetSize(v2(r.w.max(1.0).round(), r.h.round()))?;
-        let c = self.visual.Compositor()?;
-        let a = c.CreateScalarKeyFrameAnimation()?;
-        let step = c.CreateStepEasingFunctionWithStepCount(1)?;
-        a.InsertKeyFrame(0.0, 1.0)?;
-        a.InsertKeyFrameWithEasingFunction(0.5, 0.0, &step)?;
-        a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &step)?;
-        a.SetDuration(span(Duration::from_millis(1060)))?;
-        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-        self.visual.StartAnimation(h!("Opacity"), &a)
+    pub fn place(&self, r: Rect) -> crate::Result<()> {
+        self.visual.set_offset(r.x, r.y);
+        self.visual.set_size(r.w.max(1.5), r.h.max(8.0));
+        Ok(())
     }
 }
 
-/// How far the pointer reaches: icons near it grow. One per bar.
+/// Dock-style pointer magnification lens shared across app icons on a bar island.
 pub struct Lens {
-    pub props: CompositionPropertySet,
+    pub state: Rc<RefCell<LensState>>,
 }
+
 impl Lens {
-    pub fn new(gfx: &Gfx) -> Result<Lens> {
-        let props = gfx.compositor.CreatePropertySet()?;
-        props.InsertScalar(h!("x"), 0.0)?;
-        props.InsertScalar(h!("k"), 0.0)?;
-        Ok(Lens { props })
+    pub fn new(_gfx: &Gfx) -> crate::Result<Lens> {
+        Ok(Lens { state: Rc::new(RefCell::new(LensState::default())) })
     }
-    /// Let a visual centred at `x` (in the lens' coordinates) grow up to `max` times.
-    pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> Result<()> {
-        let c = v.Compositor()?;
-        let near = "Max(0, 1 - Abs(this.Target.Offset.X + this.Target.Size.X / 2 - l.x) / r)";
-        let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3(1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1)")))?;
-        e.SetReferenceParameter(h!("l"), &self.props)?;
-        e.SetScalarParameter(h!("r"), reach)?;
-        e.SetScalarParameter(h!("m"), max - 1.0)?;
-        v.StartAnimation(h!("Scale"), &e)
+    pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> crate::Result<()> {
+        v.0.borrow_mut().lens = Some((self.state.clone(), reach, max));
+        Ok(())
     }
-    pub fn follow(&self, x: f32) -> Result<()> {
-        self.props.InsertScalar(h!("x"), x)
+    pub fn follow(&self, x: f32) -> crate::Result<()> {
+        self.state.borrow_mut().x = x;
+        Ok(())
     }
-    /// 1 while the pointer is over the bar, 0 otherwise.
-    pub fn strength(&self, k: f32, time: Duration) -> Result<()> {
-        let c = self.props.Compositor()?;
-        let a = c.CreateScalarKeyFrameAnimation()?;
-        a.InsertKeyFrame(1.0, k)?;
-        a.SetDuration(span(time.max(Duration::from_millis(1))))?;
-        self.props.StartAnimation(h!("k"), &a)
+    pub fn strength(&self, k: f32, time: Duration) -> crate::Result<()> {
+        let mut s = self.state.borrow_mut();
+        if time.is_zero() {
+            s.strength = k;
+            s.anim = None;
+            return Ok(());
+        }
+        let from = s.strength;
+        s.anim = Some(KeyframeAnim {
+            prop: Prop::Opacity,
+            start: Instant::now(),
+            delay: Duration::ZERO,
+            duration: time,
+            keys: vec![(0.0, from), (1.0, k)],
+            ease_out: true,
+            repeat: false,
+            auto_reverse: false,
+        });
+        Ok(())
     }
 }

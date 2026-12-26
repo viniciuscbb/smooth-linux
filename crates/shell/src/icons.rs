@@ -34,5 +34,7 @@ pub fn load(key: &str) -> Option<Pixels> {
     if key.contains(":\\") && ["png", "jpg", "jpeg", "ico", "webp", "bmp"].contains(&ext.as_str()) {
         return image::load(key, 96).ok();
     }
-    apps::icon(key, SIZE.load(Relaxed)).or_else(|| apps::sender_icon(key))
+    apps::icon(key, SIZE.load(Relaxed))
+        .or_else(|| apps::sender_icon(key))
+        .or_else(|| smooth_platform::wins::icon_for_app(key, SIZE.load(Relaxed)))
 }

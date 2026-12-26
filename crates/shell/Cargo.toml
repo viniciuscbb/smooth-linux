@@ -1,6 +1,6 @@
 [package]
 name = "smooth-shell"
-description = "A shell for Windows 11: a floating bar of glass islands and a pill that turns into whatever you need"
+description = "A shell for Linux (Zorin OS / X11): a floating bar of glass islands and a pill that turns into whatever you need"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,9 +17,6 @@ smooth-motion.workspace = true
 smooth-compose.workspace = true
 smooth-platform.workspace = true
 serde_json.workspace = true
-windows.workspace = true
-windows-core.workspace = true
-windows-numerics.workspace = true
-
-[build-dependencies]
-winresource = "0.1"
+image.workspace = true
+libc.workspace = true
+x11rb.workspace = true

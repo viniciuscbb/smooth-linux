@@ -1,63 +1,106 @@
-//! Processor, memory, disks, network traffic. Read only while something shows them.
+//! System load, memory, disks, network traffic, and top processes read directly from `/proc`.
+use std::collections::HashMap;
+use std::ffi::CString;
 use std::time::Instant;
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::NetworkManagement::IpHelper::*;
-use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Diagnostics::ToolHelp::*;
-use windows::Win32::System::Ioctl::*;
-use windows::Win32::System::ProcessStatus::*;
-use windows::Win32::System::SystemInformation::*;
-use windows::Win32::System::Threading::*;
-use windows::Win32::System::IO::DeviceIoControl;
 
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Disk {
     pub letter: char,
     pub label: String,
     pub free: u64,
     pub total: u64,
-    /// How much of the time the drive it is on was at work, 0–1.
     pub busy: f32,
 }
-#[derive(Clone, Debug, PartialEq, Default)]
+
+#[derive(Clone, Debug, Default)]
 pub struct Stats {
-    /// 0–1.
     pub cpu: f32,
     pub mem_used: u64,
     pub mem_total: u64,
     pub disks: Vec<Disk>,
-    /// Bytes per second.
     pub down: f64,
     pub up: f64,
 }
-#[derive(Clone, Debug, PartialEq)]
+
+#[derive(Clone, Debug)]
 pub struct Process {
     pub exe: String,
     pub cpu: f32,
     pub memory: u64,
 }
 
-#[derive(Default)]
 pub struct Sampler {
     cpu: (u64, u64),
     net: Option<(u64, u64, Instant)>,
-    /// Idle time and clock of each drive, by its number.
-    drives: std::collections::HashMap<u32, (i64, i64)>,
-    per_process: std::collections::HashMap<u32, u64>,
+    drives: HashMap<String, (u64, Instant)>,
+    per_process: HashMap<u32, u64>,
     process_total: u64,
 }
 
-fn ft(t: FILETIME) -> u64 {
-    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
-}
-fn cpu_times() -> (u64, u64) {
-    let (mut i, mut k, mut u) = Default::default();
-    unsafe {
-        let _ = GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u));
+impl Default for Sampler {
+    fn default() -> Self {
+        Self { cpu: (0, 0), net: None, drives: HashMap::new(), per_process: HashMap::new(), process_total: 0 }
     }
-    // Kernel time includes idle time.
-    (ft(i), ft(k) + ft(u))
+}
+
+fn cpu_times() -> (u64, u64) {
+    let Ok(s) = std::fs::read_to_string("/proc/stat") else { return (0, 0) };
+    let Some(line) = s.lines().next() else { return (0, 0) };
+    let nums: Vec<u64> = line.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect();
+    if nums.len() < 4 {
+        return (0, 0);
+    }
+    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+    let total: u64 = nums.iter().sum();
+    (idle, total)
+}
+
+fn mem_info() -> (u64, u64) {
+    let Ok(s) = std::fs::read_to_string("/proc/meminfo") else { return (0, 0) };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    for line in s.lines() {
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("MemTotal:") => total = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024,
+            Some("MemAvailable:") => avail = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024,
+            _ => {}
+        }
+    }
+    (total.saturating_sub(avail), total)
+}
+
+fn traffic() -> (u64, u64) {
+    let Ok(s) = std::fs::read_to_string("/proc/net/dev") else { return (0, 0) };
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for line in s.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else { continue };
+        let name = iface.trim();
+        if name == "lo" || name.starts_with("docker") || name.starts_with("veth") || name.starts_with("br-") {
+            continue;
+        }
+        let cols: Vec<u64> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        if cols.len() >= 9 {
+            rx += cols[0];
+            tx += cols[8];
+        }
+    }
+    (rx, tx)
+}
+
+fn disk_io_ms() -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    let Ok(s) = std::fs::read_to_string("/proc/diskstats") else { return map };
+    for line in s.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 13 {
+            let name = cols[2].to_string();
+            if let Ok(io_ms) = cols[12].parse::<u64>() {
+                map.insert(name, io_ms);
+            }
+        }
+    }
+    map
 }
 
 impl Sampler {
@@ -66,71 +109,69 @@ impl Sampler {
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
         self.cpu = (idle, total);
-        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        unsafe {
-            let _ = GlobalMemoryStatusEx(&mut m);
-        }
+        let (mem_used, mem_total) = mem_info();
         let (rx, tx) = traffic();
         let now = Instant::now();
         let (mut down, mut up) = (0.0, 0.0);
         if let Some((r0, t0, at)) = self.net {
             let s = (now - at).as_secs_f64().max(0.001);
-            (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
+            down = rx.saturating_sub(r0) as f64 / s;
+            up = tx.saturating_sub(t0) as f64 / s;
         }
         self.net = Some((rx, tx, now));
-        let mut disks = disks();
-        self.activity(&mut disks);
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
-    }
-
-    /// Partitions of one drive share its activity, as in Task Manager.
-    fn activity(&mut self, disks: &mut [Disk]) {
-        let mut seen = std::collections::HashMap::new();
-        for d in disks {
-            let Some(n) = drive(d.letter) else { continue };
-            let Some(now) = seen.get(&n).copied().or_else(|| drive_times(n)) else { continue };
-            seen.insert(n, now);
-            d.busy = self.drives.get(&n).map_or(0.0, |was| busy(*was, now));
-        }
-        self.drives = seen;
-    }
-
-    /// The hungriest programs, processes of one program added together.
-    pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
-        let mut out: Vec<Process> = vec![];
-        let mut seen = std::collections::HashMap::new();
-        let (_, total) = cpu_times();
-        let dt = total.saturating_sub(self.process_total).max(1);
-        unsafe {
-            let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(s, &mut e).is_ok();
-            while more {
-                let pid = e.th32ProcessID;
-                if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
-                    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
-                    let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
-                    let (mut a, mut b, mut k, mut u) = Default::default();
-                    let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
-                    let (mut buf, mut len) = ([0u16; 1024], 1024u32);
-                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
-                    let _ = CloseHandle(p);
-                    let used = ft(k) + ft(u);
-                    let cpu = self.per_process.get(&pid).map_or(0.0, |old| used.saturating_sub(*old) as f32 / dt as f32);
-                    seen.insert(pid, used);
-                    if !exe.is_empty() {
-                        match out.iter_mut().find(|o| o.exe == exe) {
-                            Some(o) => {
-                                o.cpu += cpu;
-                                o.memory += c.PrivateUsage as u64;
-                            }
-                            None => out.push(Process { exe, cpu, memory: c.PrivateUsage as u64 }),
-                        }
+        let mut disks = disks_with_dev();
+        let io = disk_io_ms();
+        for (d, dev) in &mut disks {
+            if let Some(&io_ms) = io.get(dev.as_str()) {
+                if let Some(&(prev_ms, prev_at)) = self.drives.get(dev.as_str()) {
+                    let elapsed_ms = (now - prev_at).as_secs_f32() * 1000.0;
+                    if elapsed_ms > 10.0 {
+                        d.busy = (io_ms.saturating_sub(prev_ms) as f32 / elapsed_ms).clamp(0.0, 1.0);
                     }
                 }
-                more = Process32NextW(s, &mut e).is_ok();
+                self.drives.insert(dev.clone(), (io_ms, now));
             }
-            let _ = CloseHandle(s);
+        }
+        Stats {
+            cpu: if first || dt == 0 { 0.0 } else { (1.0 - di as f32 / dt as f32).clamp(0.0, 1.0) },
+            mem_used,
+            mem_total,
+            disks: disks.into_iter().map(|(d, _)| d).collect(),
+            down,
+            up,
+        }
+    }
+    pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
+        let mut out: Vec<Process> = vec![];
+        let mut seen = HashMap::new();
+        let (_, total) = cpu_times();
+        let dt = total.saturating_sub(self.process_total).max(1);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+                let Some(exe) = crate::util::process_path(pid) else { continue };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+                let Some(rparen) = stat.rfind(')') else { continue };
+                let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+                if fields.len() < 22 {
+                    continue;
+                }
+                let utime: u64 = fields[11].parse().unwrap_or(0);
+                let stime: u64 = fields[12].parse().unwrap_or(0);
+                let used = utime + stime;
+                let rss_pages: u64 = fields[21].parse().unwrap_or(0);
+                let memory = rss_pages * page_size;
+                let cpu = self.per_process.get(&pid).map_or(0.0, |old| (used.saturating_sub(*old) as f32 / dt as f32).clamp(0.0, 1.0));
+                seen.insert(pid, used);
+                match out.iter_mut().find(|o| o.exe == exe) {
+                    Some(o) => {
+                        o.cpu += cpu;
+                        o.memory += memory;
+                    }
+                    None => out.push(Process { exe, cpu, memory }),
+                }
+            }
         }
         self.per_process = seen;
         self.process_total = total;
@@ -144,79 +185,56 @@ impl Sampler {
     }
 }
 
-fn traffic() -> (u64, u64) {
-    unsafe {
-        // Only the interface that leads to the internet; virtual ones would count twice.
-        let mut i = 0u32;
-        if GetBestInterface(u32::from_le_bytes([1, 1, 1, 1]), &mut i) != 0 {
-            return (0, 0);
-        }
-        let mut row = MIB_IF_ROW2 { InterfaceIndex: i, ..Default::default() };
-        if GetIfEntry2(&mut row).is_err() {
-            return (0, 0);
-        }
-        (row.InOctets, row.OutOctets)
+fn statvfs(path: &str) -> Option<(u64, u64)> {
+    let c = CString::new(path).ok()?;
+    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut v) } != 0 {
+        return None;
     }
+    let frsize = v.f_frsize as u64;
+    Some((v.f_bavail as u64 * frsize, v.f_blocks as u64 * frsize))
 }
 
-/// The part of the time between two readings of (idle time, clock) that was not idle.
-fn busy(was: (i64, i64), now: (i64, i64)) -> f32 {
-    let (idle, time) = (now.0 - was.0, now.1 - was.1);
-    if time <= 0 {
-        return 0.0;
+fn disks_with_dev() -> Vec<(Disk, String)> {
+    let mut out = vec![];
+    let mut seen_devs = std::collections::HashSet::new();
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return out };
+    for line in mounts.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let (dev, mount, fstype) = (cols[0], cols[1], cols[2]);
+        if !dev.starts_with("/dev/") || dev.starts_with("/dev/loop") {
+            continue;
+        }
+        if matches!(fstype, "squashfs" | "tmpfs" | "devtmpfs" | "overlay" | "iso9660") {
+            continue;
+        }
+        if mount.starts_with("/snap") || mount.starts_with("/boot/efi") || mount == "/etc" {
+            continue;
+        }
+        if !seen_devs.insert(dev.to_string()) {
+            continue;
+        }
+        let Some((free, total)) = statvfs(mount) else { continue };
+        if total < 100 * 1024 * 1024 {
+            continue;
+        }
+        let letter = if mount == "/" { '/' } else { mount.rsplit('/').next().and_then(|s| s.chars().next()).unwrap_or('D').to_ascii_uppercase() };
+        let label = if mount == "/" { "System".into() } else { mount.rsplit('/').next().unwrap_or(mount).to_string() };
+        let short_dev = dev.strip_prefix("/dev/").unwrap_or(dev).to_string();
+        out.push((Disk { letter, label, free, total, busy: 0.0 }, short_dev));
     }
-    (1.0 - idle as f64 / time as f64).clamp(0.0, 1.0) as f32
-}
-/// Ask a drive something that needs no rights and does not wake it up.
-fn ask<T: Default>(path: &str, code: u32) -> Option<T> {
-    unsafe {
-        let h = CreateFileW(&HSTRING::from(path), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
-        let (mut out, mut n) = (T::default(), 0u32);
-        let done = DeviceIoControl(h, code, None, 0, Some(&mut out as *mut T as _), size_of::<T>() as u32, Some(&mut n), None);
-        let _ = CloseHandle(h);
-        done.ok().map(|_| out)
+    if out.is_empty() {
+        if let Some((free, total)) = statvfs("/") {
+            out.push((Disk { letter: '/', label: "System".into(), free, total, busy: 0.0 }, String::new()));
+        }
     }
-}
-/// The number of the drive a letter is on. A volume over several drives has none.
-fn drive(letter: char) -> Option<u32> {
-    ask::<STORAGE_DEVICE_NUMBER>(&format!(r"\\.\{letter}:"), IOCTL_STORAGE_GET_DEVICE_NUMBER).map(|d| d.DeviceNumber)
-}
-fn drive_times(n: u32) -> Option<(i64, i64)> {
-    ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
+    out.truncate(6);
+    out
 }
 
-/// The letters of the disks that are built in, or behave like it.
-pub(crate) fn fixed() -> Vec<char> {
-    const FIXED: u32 = 3;
-    let mask = unsafe { GetLogicalDrives() };
-    let letters = (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char);
-    letters.filter(|l| unsafe { GetDriveTypeW(&HSTRING::from(format!("{l}:\\"))) == FIXED }).collect()
-}
 pub fn disks() -> Vec<Disk> {
-    fixed()
-        .into_iter()
-        .filter_map(|letter| unsafe {
-            let root = HSTRING::from(format!("{letter}:\\"));
-            let (mut free, mut total) = (0u64, 0u64);
-            GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
-            let mut b = [0u16; 64];
-            let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
-            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn activity_is_the_time_not_idle() {
-        assert_eq!(busy((0, 0), (75, 100)), 0.25);
-        assert_eq!(busy((50, 100), (50, 200)), 1.0);
-        // The two clocks are not read at the very same moment.
-        assert_eq!(busy((0, 0), (101, 100)), 0.0);
-        assert_eq!(busy((10, 100), (10, 100)), 0.0);
-        // After a drive was taken out and another has its number.
-        assert_eq!(busy((500, 900), (1, 2)), 0.0);
-    }
+    disks_with_dev().into_iter().map(|(d, _)| d).collect()
 }

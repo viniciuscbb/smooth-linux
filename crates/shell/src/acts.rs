@@ -363,7 +363,7 @@ impl App {
             Act::Set(f) => self.set(|c| f(c)),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
-                    self.say(tr("That did not work"), &e.message());
+                    self.say(tr("That did not work"), &e);
                 }
                 self.st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;

@@ -20,7 +20,7 @@ use smooth_platform::image::Pixels;
 use smooth_platform::{apps, clipboard, keys, util, wins};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use crate::win::vk::*;
 
 /// On its way to where the user was writing.
 pub struct Pasting {

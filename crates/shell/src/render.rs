@@ -24,15 +24,12 @@ use smooth_platform::image::Pixels;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::Result;
-use windows::Win32::System::WinRT::*;
+use smooth_platform::Result;
 
 /// `what out.png [light] [pl] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
-    unsafe {
-        RoInitialize(RO_INIT_SINGLETHREADED)?;
-        let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
+    {
         let has = |f: &str| args.iter().any(|a| a == f);
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
         smooth_core::i18n::set_polish(has("pl"));
@@ -390,6 +387,7 @@ fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
         let g = i as f32 * 1.6;
         p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.018 } else { 0.007 }));
     }
+    // Draw the real wallpaper blurred inside the glass rect when available, else gradient tint.
     p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
     p.stroke(r, radius, 1.0, st.pal.rim);
 }

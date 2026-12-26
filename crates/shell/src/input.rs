@@ -16,7 +16,7 @@ use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use crate::win::vk::*;
 
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
@@ -150,7 +150,7 @@ impl App {
                         self.close(false);
                         self.point(n, None);
                         // An earlier press does not count.
-                        util::pressed(VK_ESCAPE);
+                        util::pressed(VK_ESCAPE.0);
                         self.grab = Grab::Window;
                         self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
                         self.haul();
@@ -180,7 +180,7 @@ impl App {
         let Some(mut c) = self.shown.cargo else { return };
         // The keyboard belongs to another program, so nobody tells us about its keys.
         self.later(Tick::Haul, 60);
-        if util::pressed(VK_ESCAPE) || !wins::exists(c.win) {
+        if util::pressed(VK_ESCAPE.0) || !wins::exists(c.win) {
             win::capture(None);
             return self.let_go();
         }
@@ -1067,7 +1067,7 @@ impl App {
             }
             VK_BACK => self.st.drafts.entry(Field::Filter).or_default().delete(Move::Left),
             _ => {
-                let c = unsafe { char::from_u32(MapVirtualKeyW(k.0 as u32, MAPVK_VK_TO_CHAR) & 0xffff) };
+                let c = char::from_u32(k.0 as u32);
                 let Some(c) = c.filter(|c| c.is_alphanumeric() || *c == ' ') else { return };
                 self.st.drafts.entry(Field::Filter).or_default().insert(&c.to_lowercase().to_string());
             }

@@ -1,169 +1,140 @@
-//! Small helpers shared by the other modules.
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::*;
-use windows::Win32::System::Time::*;
-use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
+//! Common Linux helpers: data directory, time, GNOME look, X11 RandR monitors, launching, SHA-256, session.
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use x11rb::connection::Connection;
+use x11rb::protocol::randr;
+use x11rb::protocol::xproto;
+use x11rb::rust_connection::RustConnection;
 
-pub fn hwnd(h: isize) -> HWND {
-    HWND(h as _)
-}
-pub fn id(h: HWND) -> isize {
-    h.0 as isize
-}
-/// Text of a fixed-size, zero-terminated buffer.
-pub fn text(buf: &[u16]) -> String {
-    String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
-}
-/// Take over a string allocated by COM.
-pub fn take(p: PWSTR) -> String {
-    unsafe {
-        if p.is_null() {
-            return String::new();
-        }
-        let s = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as _));
-        s
+static X_UTIL: OnceLock<Mutex<Option<(RustConnection, usize, u32)>>> = OnceLock::new();
+static GLOBAL_SCALE: OnceLock<f32> = OnceLock::new();
+static MON_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Monitor>)>>> = OnceLock::new();
+
+fn with_x_util<T>(mut f: impl FnMut(&RustConnection, usize, u32) -> Option<T>) -> Option<T> {
+    if std::env::var_os("DISPLAY").is_none() {
+        return None;
     }
+    let mutex = X_UTIL.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().ok()?;
+    for attempt in 0..2 {
+        if guard.is_none() {
+            let (conn, screen_num) = RustConnection::connect(None).ok()?;
+            let root = conn.setup().roots[screen_num].root;
+            *guard = Some((conn, screen_num, root));
+        }
+        if let Some((conn, screen_num, root)) = guard.as_ref() {
+            if let Some(res) = f(conn, *screen_num, *root) {
+                return Some(res);
+            }
+        }
+        if attempt == 0 {
+            *guard = None;
+        }
+    }
+    None
 }
 
-/// `%LOCALAPPDATA%\Smooth`, or `SMOOTH_HOME` for tests and portable use.
+pub fn hwnd(h: isize) -> isize {
+    h
+}
+
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("SMOOTH_HOME") {
         return p.into();
     }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(smooth_core::APP)
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("smooth");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/share/smooth");
+    }
+    std::env::temp_dir().join("smooth")
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
-const EPOCH: i64 = 11_644_473_600;
-/// Seconds of local time for a moment in UTC, daylight saving included.
+
+/// Convert UTC epoch seconds to local wall-clock epoch seconds using `libc::localtime_r`.
 pub fn to_local(utc: i64) -> i64 {
-    unsafe {
-        let t = ((utc + EPOCH) * 10_000_000) as u64;
-        let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-        let (mut s, mut l, mut out) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
-        if FileTimeToSystemTime(&ft, &mut s).is_err() || SystemTimeToTzSpecificLocalTime(None, &s, &mut l).is_err() || SystemTimeToFileTime(&l, &mut out).is_err() {
-            return utc;
-        }
-        ((out.dwHighDateTime as u64) << 32 | out.dwLowDateTime as u64) as i64 / 10_000_000 - EPOCH
+    let t = utc as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        return utc;
     }
+    utc + tm.tm_gmtoff as i64
 }
+
 pub fn local_now() -> i64 {
     to_local(now())
 }
 
-pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
-    let (mut v, mut n) = (0u32, 4u32);
-    unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n)) }.is_ok().then_some(v)
+pub fn short_path(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
 }
-pub fn reg_bytes(root: HKEY, path: &str, name: &str) -> Option<Vec<u8>> {
-    let (path, name) = (HSTRING::from(path), HSTRING::from(name));
-    unsafe {
-        let mut n = 0u32;
-        RegGetValueW(root, &path, &name, RRF_RT_ANY, None, None, Some(&mut n)).ok().ok()?;
-        let mut v = vec![0u8; n as usize];
-        RegGetValueW(root, &path, &name, RRF_RT_ANY, None, Some(v.as_mut_ptr() as _), Some(&mut n)).ok().ok()?;
-        v.truncate(n as usize);
-        Some(v)
+
+pub(crate) fn gsettings_get(schema: &str, key: &str) -> Option<String> {
+    let out = Command::new("gsettings").args(["get", schema, key]).stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
     }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Some(s.trim_matches('\'').to_string())
 }
-/// The names of the keys under a key.
-pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
-    let mut out = vec![];
-    unsafe {
-        let mut k = HKEY::default();
-        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut k).is_ok() {
-            // No key has a longer name.
-            let (mut b, mut n) = ([0u16; 256], 256);
-            while RegEnumKeyExW(k, out.len() as u32, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_ok() {
-                out.push(String::from_utf16_lossy(&b[..n as usize]));
-                n = 256;
-            }
-            let _ = RegCloseKey(k);
-        }
-    }
-    out
+
+pub(crate) fn gsettings_set(schema: &str, key: &str, value: &str) -> bool {
+    Command::new("gsettings")
+        .args(["set", schema, key, value])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
-pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
-    let b = reg_bytes(root, path, name)?;
-    Some(text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
-}
-/// Live host backdrop blur requires Windows 11 (build 22000+).
+
 pub fn win11() -> bool {
-    reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse::<u32>().ok()).is_some_and(|b| b >= 22000)
-}
-pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
-    let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
-    unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2).ok() }
-}
-pub fn reg_set_u32(root: HKEY, path: &str, name: &str, value: u32) -> Result<()> {
-    unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const _ as _), 4).ok() }
-}
-pub fn reg_delete(root: HKEY, path: &str, name: &str) {
-    unsafe {
-        let _ = RegDeleteKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name));
-    }
+    false
 }
 
-/// Removes a key and everything in it.
-pub fn reg_delete_tree(root: HKEY, path: &str) {
-    unsafe {
-        let _ = RegDeleteTreeW(root, &HSTRING::from(path));
-    }
-}
-/// The old eight-letter form of a path, which has no spaces; the path itself where there is none.
-pub fn short_path(p: &std::path::Path) -> String {
-    let mut b = [0u16; 1024];
-    let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(&HSTRING::from(p.as_os_str()), Some(&mut b)) } as usize;
-    let long = p.to_string_lossy();
-    if n == 0 || n >= b.len() || !long.contains(' ') {
-        long.into_owned()
-    } else {
-        text(&b[..n])
-    }
-}
-
-/// Choices the user made in Windows that the shell follows.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemLook {
     pub dark: bool,
     pub transparency: bool,
     pub animations: bool,
     pub h24: bool,
     pub polish: bool,
-    /// The accent colour of Windows as `0xrrggbb`. Programs with moving wallpapers can keep it in step with the picture.
     pub accent: Option<u32>,
 }
+
 pub fn system_look() -> SystemLook {
-    const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-    unsafe {
-        let mut anim = BOOL(1);
-        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default());
-        let mut lang = [0u16; 85];
-        windows::Win32::Globalization::GetUserDefaultLocaleName(&mut lang);
-        let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
-        SystemLook {
-            dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
-            transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
-            animations: anim.as_bool(),
-            h24,
-            polish: windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x15 || text(&lang).starts_with("pl"),
-            // Kept as 0xaabbggrr.
-            accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
-        }
-    }
+    let scheme = gsettings_get("org.gnome.desktop.interface", "color-scheme").unwrap_or_default();
+    let gtk = gsettings_get("org.gnome.desktop.interface", "gtk-theme").unwrap_or_default().to_lowercase();
+    let dark = scheme.contains("dark") || (!scheme.contains("light") && gtk.contains("dark"));
+    let animations = gsettings_get("org.gnome.desktop.interface", "enable-animations").is_none_or(|v| v != "false");
+    let clock = gsettings_get("org.gnome.desktop.interface", "clock-format").unwrap_or_default();
+    let h24 = !clock.contains("12h");
+    let lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default().to_lowercase();
+    let polish = lang.starts_with("pl");
+    let accent = gsettings_get("org.gnome.desktop.interface", "accent-color").and_then(|s| match s.as_str() {
+        "blue" => Some(0x3584e4),
+        "teal" => Some(0x2190a4),
+        "green" => Some(0x3a944a),
+        "yellow" => Some(0xc88800),
+        "orange" => Some(0xed5b00),
+        "red" => Some(0xe62d42),
+        "pink" => Some(0xd56199),
+        "purple" => Some(0x9141ac),
+        "slate" => Some(0x6f8396),
+        _ => None,
+    });
+    SystemLook { dark, transparency: true, animations, h24, polish, accent }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,193 +148,296 @@ pub struct Monitor {
     pub scale: f32,
     pub primary: bool,
 }
-pub fn monitors() -> Vec<Monitor> {
-    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
-        unsafe {
-            let out = &mut *(l.0 as *mut Vec<Monitor>);
-            let mut i = MONITORINFOEXW::default();
-            i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(m, &mut i as *mut _ as _).as_bool() {
-                let (mut dx, mut dy) = (96, 96);
-                let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                let r = i.monitorInfo.rcMonitor;
-                out.push(Monitor {
-                    id: m.0 as isize,
-                    name: text(&i.szDevice),
-                    x: r.left,
-                    y: r.top,
-                    w: r.right - r.left,
-                    h: r.bottom - r.top,
-                    scale: dx as f32 / 96.0,
-                    primary: i.monitorInfo.dwFlags & 1 != 0,
-                });
+
+fn global_scale() -> f32 {
+    *GLOBAL_SCALE.get_or_init(|| {
+        if let Some(s) = gsettings_get("org.gnome.desktop.interface", "scaling-factor") {
+            if let Some(n) = s.split_whitespace().last().and_then(|v| v.parse::<f32>().ok()) {
+                if n >= 1.0 && n <= 4.0 {
+                    return n;
+                }
             }
-            true.into()
+        }
+        if let Some(s) = gsettings_get("org.gnome.desktop.interface", "text-scaling-factor") {
+            if let Ok(n) = s.parse::<f32>() {
+                if (0.75..=3.0).contains(&n) {
+                    return n;
+                }
+            }
+        }
+        1.0
+    })
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    let cache = MON_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((at, ref mons)) = *g {
+            if at.elapsed() < Duration::from_secs(2) {
+                return mons.clone();
+            }
         }
     }
-    let mut v: Vec<Monitor> = vec![];
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+    let scale = global_scale();
+    let x11_mons = with_x_util(|conn, screen_num, root| {
+        let screen = &conn.setup().roots[screen_num];
+        let primary = randr::get_output_primary(conn, root).ok()?.reply().ok().map(|r| r.output).unwrap_or(0);
+        let res = randr::get_screen_resources_current(conn, root).ok()?.reply().ok()?;
+        let mut out = vec![];
+        for (idx, &output) in res.outputs.iter().enumerate() {
+            let Ok(info) = randr::get_output_info(conn, output, res.config_timestamp).ok()?.reply() else { continue };
+            if info.crtc == 0 || info.connection != randr::Connection::CONNECTED {
+                continue;
+            }
+            let Ok(crtc) = randr::get_crtc_info(conn, info.crtc, res.config_timestamp).ok()?.reply() else { continue };
+            if crtc.width == 0 || crtc.height == 0 {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&info.name).to_string();
+            out.push(Monitor {
+                id: (output as isize).max(idx as isize + 1),
+                name,
+                x: crtc.x as i32,
+                y: crtc.y as i32,
+                w: crtc.width as i32,
+                h: crtc.height as i32,
+                scale,
+                primary: output == primary,
+            });
+        }
+        if out.is_empty() {
+            out.push(Monitor {
+                id: 1,
+                name: "default".into(),
+                x: 0,
+                y: 0,
+                w: screen.width_in_pixels as i32,
+                h: screen.height_in_pixels as i32,
+                scale,
+                primary: true,
+            });
+        }
+        if !out.iter().any(|m| m.primary) {
+            out[0].primary = true;
+        }
+        out.sort_by_key(|m| (!m.primary, m.x, m.y));
+        Some(out)
+    });
+    let result = x11_mons.unwrap_or_else(|| {
+        vec![Monitor { id: 1, name: "headless".into(), x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, primary: true }]
+    });
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), result.clone()));
     }
-    v.sort_by_key(|m| (!m.primary, m.x, m.y));
-    v
+    result
 }
+
 pub fn cursor() -> (i32, i32) {
-    let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-    }
-    (p.x, p.y)
+    with_x_util(|conn, _, root| {
+        let q = xproto::query_pointer(conn, root).ok()?.reply().ok()?;
+        Some((q.root_x as i32, q.root_y as i32))
+    })
+    .unwrap_or((0, 0))
 }
-/// Whether a key was pressed since this was last asked, whoever has the keyboard.
-pub fn pressed(k: VIRTUAL_KEY) -> bool {
-    unsafe { GetAsyncKeyState(k.0 as i32) != 0 }
-}
+
 pub fn monitor_at(x: i32, y: i32) -> isize {
-    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST).0 as isize }
+    let ms = monitors();
+    ms.iter()
+        .find(|m| x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + m.h)
+        .or_else(|| ms.first())
+        .map_or(1, |m| m.id)
 }
 
-/// Open anything the shell can open: a path, a link, `ms-settings:` pages.
+pub fn pressed(_k: u16) -> bool {
+    false
+}
+
 pub fn open(target: &str) -> bool {
-    run(target, "", false)
-}
-pub fn run(target: &str, args: &str, admin: bool) -> bool {
-    let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    unsafe {
-        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
-        r.0 as isize > 32
+    if target.is_empty() {
+        return false;
     }
-}
-/// Open a file with the program that changes such files.
-pub fn edit(path: &str) -> bool {
-    unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
-}
-/// Show a file selected in its folder.
-pub fn reveal(path: &str) {
-    run("explorer.exe", &format!("/select,\"{path}\""), false);
+    Command::new("xdg-open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
-/// Ask Windows for the right to bring a window forward. It is granted to whoever sent the last input.
-pub fn earn_foreground() {
-    unsafe {
-        SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+pub fn run(target: &str, args: &str, admin: bool) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    if target.contains("://") && args.is_empty() && !admin {
+        return open(target);
+    }
+    let mut cmd = if admin {
+        let mut c = Command::new("pkexec");
+        c.arg(target);
+        c
+    } else {
+        Command::new(target)
+    };
+    if !args.is_empty() {
+        cmd.args(split_args(args));
+    }
+    if let Some(dir) = Path::new(target).parent().filter(|p| p.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+pub(crate) fn split_args(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for ch in s.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            esc = true;
+        } else if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+pub fn edit(path: &str) -> bool {
+    open(path)
+}
+
+pub fn reveal(path: &str) {
+    let p = Path::new(path);
+    let uri = format!("file://{}", path);
+    let ok = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{uri}"),
+            "string:",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        if let Some(parent) = p.parent() {
+            open(&parent.to_string_lossy());
+        } else {
+            open(path);
+        }
     }
 }
+
+pub fn earn_foreground() {}
 
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        f();
-    });
+    let r = std::thread::Builder::new().name(name.into()).stack_size(2 * 1024 * 1024).spawn(f);
     if let Err(e) = r {
-        eprintln!("cannot start a thread: {e}");
+        eprintln!("cannot start thread {name}: {e}");
     }
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
-    unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (mut b, mut n) = ([0u16; 1024], 1024u32);
-        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
-        let _ = CloseHandle(p);
-        r.ok()?;
-        Some(String::from_utf16_lossy(&b[..n as usize]))
-    }
-}
-/// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
-pub fn sha256(b: &[u8]) -> String {
-    use windows::Win32::Security::Cryptography::*;
-    let mut sum = [0u8; 32];
-    let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut sum) }.is_ok();
-    sum.iter().filter(|_| ok).map(|b| format!("{b:02x}")).collect()
-}
-pub fn file_stem(path: &str) -> String {
-    std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| {
+        let s = p.to_string_lossy().into_owned();
+        s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
+    })
 }
 
-/// Seconds since the last key press or mouse move.
+pub fn sha256(b: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b);
+    let digest = h.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn file_stem(path: &str) -> String {
+    Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 pub fn idle_seconds() -> u32 {
-    unsafe {
-        let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        let _ = GetLastInputInfo(&mut i);
-        windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) / 1000
-    }
+    with_x_util(|conn, _, root| {
+        let info = x11rb::protocol::screensaver::query_info(conn, root).ok()?.reply().ok()?;
+        Some(info.ms_since_user_input / 1000)
+    })
+    .unwrap_or(0)
 }
 
 pub fn user_name() -> String {
-    use windows::Win32::Security::Authentication::Identity::*;
-    unsafe {
-        let (mut b, mut n) = ([0u16; 256], 256u32);
-        if GetUserNameExW(NameDisplay, Some(PWSTR(b.as_mut_ptr())), &mut n) && n > 0 {
-            return text(&b);
+    if let Ok(u) = std::env::var("USER") {
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            for line in passwd.lines() {
+                let mut parts = line.split(':');
+                if parts.next() == Some(u.as_str()) {
+                    let gecos = parts.nth(3).unwrap_or("");
+                    let name = gecos.split(',').next().unwrap_or("").trim();
+                    if !name.is_empty() {
+                        return name.to_string();
+                    }
+                }
+            }
         }
+        return u;
     }
-    std::env::var("USERNAME").unwrap_or_default()
+    String::new()
 }
 
 pub mod session {
-    //! Lock, sleep, sign out, restart, shut down.
-    use windows::core::*;
-    use windows::Win32::Foundation::*;
-    use windows::Win32::Security::*;
-    use windows::Win32::System::Power::*;
-    use windows::Win32::System::Shutdown::*;
-    use windows::Win32::System::Threading::*;
-
+    use std::process::{Command, Stdio};
+    fn spawn(cmd: &str, args: &[&str]) {
+        let _ = Command::new(cmd).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
     pub fn lock() {
-        unsafe {
-            let _ = LockWorkStation();
-        }
+        spawn("loginctl", &["lock-session"]);
     }
     pub fn sign_out() {
-        unsafe {
-            let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
-        }
-    }
-    fn allow() -> Result<()> {
-        unsafe {
-            let mut t = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t)?;
-            let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
-            LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid)?;
-            p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            let r = AdjustTokenPrivileges(t, false, Some(&p), 0, None, None);
-            let _ = CloseHandle(t);
-            r
-        }
+        spawn("gnome-session-quit", &["--logout", "--no-prompt"]);
     }
     pub fn sleep() {
-        let _ = allow();
-        std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
+        spawn("systemctl", &["suspend"]);
     }
     pub fn restart() {
-        let _ = allow();
-        unsafe {
-            let _ = ExitWindowsEx(EWX_REBOOT | EWX_RESTARTAPPS, SHTDN_REASON_FLAG_PLANNED);
-        }
+        spawn("systemctl", &["reboot"]);
     }
     pub fn shut_down() {
-        let _ = allow();
-        unsafe {
-            let _ = ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED);
-        }
+        spawn("systemctl", &["poweroff"]);
     }
 }
 
-/// Hand memory that was freed, but kept at hand by the heaps, back to the system.
-pub fn give_back() {
-    use windows::Win32::System::Memory::*;
-    use windows::Win32::System::SystemServices::*;
-    let how = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
-    unsafe {
-        let _ = HeapSetInformation(None, HeapOptimizeResources, Some(&how as *const _ as _), size_of_val(&how));
-    }
-}
+pub fn give_back() {}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
-    fn sums() {
-        assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    fn sha256_matches_standard() {
+        assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    #[test]
+    fn split_args_handles_quotes() {
+        assert_eq!(split_args("--foo \"bar baz\" 'qux'"), vec!["--foo", "bar baz", "qux"]);
     }
 }

@@ -8,7 +8,9 @@ use crate::views;
 use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
+use smooth_compose::scene::{self, Visual};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
+use smooth_platform::Result;
 use smooth_core::config::{Edge, Island};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
@@ -17,10 +19,6 @@ use smooth_platform::util::Monitor;
 use smooth_platform::wins::Landing;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::core::*;
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::*;
 
 /// Something open on a screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,10 +133,11 @@ pub struct Overlay {
     pub show: isize,
     pub input: isize,
     gfx: Rc<Gfx>,
-    _target: DesktopWindowTarget,
+    root: Visual,
+    bg_wall: Option<Rc<Bitmap>>,
     /// The islands, and what opens above them.
-    bars: ContainerVisual,
-    panels: ContainerVisual,
+    bars: Visual,
+    panels: Visual,
     touch: Touch,
     style: GlassStyle,
     wall: Option<Layer>,
@@ -158,9 +157,9 @@ pub struct Overlay {
     target: Option<[Frame; 2]>,
     leaving: Vec<(Surface, Option<Carrier>)>,
     /// Drag previews fading out after a drop, and when to remove them.
-    fading_drags: Vec<(ContainerVisual, Instant)>,
+    fading_drags: Vec<(Visual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
-    shot_flight: Option<ContainerVisual>,
+    shot_flight: Option<Visual>,
     /// What is being dragged out of the stash.
     held: Option<Held>,
     region: Vec<(i32, i32, i32, i32, i32)>,
@@ -172,6 +171,8 @@ pub struct Overlay {
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
     hide_at: Option<Instant>,
+    prev_bounds: Option<(i32, i32, u32, u32)>,
+    needs_present: bool,
 }
 
 impl Overlay {
@@ -184,17 +185,13 @@ impl Overlay {
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
-        let c = &gfx.compositor;
-        // Not the topmost layer: live pictures of windows go above it.
-        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
-        let root = c.CreateContainerVisual()?;
-        target.SetRoot(&root)?;
-        let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let root = Visual::new();
+        let (bars, panels) = (Visual::new(), Visual::new());
         let glow = st.pal.accent;
         let touch = Touch::new(gfx, (620.0 * scale, 150.0 * scale), glow.alpha(0.55))?;
-        root.Children()?.InsertAtTop(&touch.visual)?;
-        root.Children()?.InsertAtTop(&bars)?;
-        root.Children()?.InsertAtTop(&panels)?;
+        root.add_top(&touch.visual);
+        root.add_top(&bars);
+        root.add_top(&panels);
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
@@ -202,7 +199,8 @@ impl Overlay {
             show,
             input,
             gfx: gfx.clone(),
-            _target: target,
+            root,
+            bg_wall: None,
             bars,
             panels,
             touch,
@@ -230,6 +228,8 @@ impl Overlay {
             unseen: false,
             kept_off: false,
             hide_at: None,
+            prev_bounds: None,
+            needs_present: true,
         };
         win::visible(show, true);
         win::visible(input, true);
@@ -249,17 +249,12 @@ impl Overlay {
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
-        let backdrop = match wall {
-            _ if solid => Backdrop::Solid,
-            Some(b) => {
-                let l = self.gfx.layer()?;
-                l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
-                l.stretch()?;
-                let brush = l.brush().cast()?;
-                self.wall = Some(l);
-                Backdrop::Wallpaper(brush)
-            }
-            None => Backdrop::Live,
+        let backdrop = if solid {
+            self.bg_wall = None;
+            Backdrop::Solid
+        } else {
+            self.bg_wall = wall.cloned().or_else(|| st.wallpaper.clone());
+            if self.bg_wall.is_some() { Backdrop::Wallpaper } else { Backdrop::Live }
         };
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
@@ -267,6 +262,7 @@ impl Overlay {
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
+        self.needs_present = true;
         Ok(())
     }
 
@@ -340,24 +336,24 @@ impl Overlay {
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
-                    s.update(&cx, &what, *r, dirty, spring)?;
+                    s.update(&cx, &what, *r, dirty, spring);
                     if opens || held {
-                        s.glass.lift(0.0, motion.feedback())?;
+                        s.glass.lift(0.0, motion.feedback());
                         // Panels lie above the other islands.
                         if let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) {
-                            self.bars.Children()?.Remove(&c.visual)?;
-                            self.bars.Children()?.InsertAtTop(&c.visual)?;
+                            self.bars.remove(&c.visual);
+                            self.bars.add_top(&c.visual);
                         }
                     }
                     if *i == Island::Apps {
-                        s.page.turn(&cx, panel.as_ref().is_some_and(|p| p.what == What::Start))?;
+                        s.page.turn(&cx, panel.as_ref().is_some_and(|p| p.what == What::Start));
                     }
                     self.bar.push((*i, s));
                 }
                 None => {
                     let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
                     let c = Carrier::new(&self.gfx, &s.glass)?;
-                    self.bars.Children()?.InsertAtTop(&c.visual)?;
+                    self.bars.add_top(&c.visual);
                     if first || !self.side.shows(*i) {
                         c.stow()?;
                         s.glass.show()?;
@@ -370,7 +366,7 @@ impl Overlay {
             }
         }
         for (i, s) in old {
-            s.glass.pop_out(motion.popover())?;
+            s.glass.pop_out(motion.popover());
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
             self.leaving.push((s, c));
         }
@@ -400,12 +396,12 @@ impl Overlay {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
-                    s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| s.what == p.what).or(motion.panel()) })?;
+                    s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| s.what == p.what).or(motion.panel()) });
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
                     let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
-                    self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                    self.panels.add_top(&s.glass.root);
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
@@ -417,13 +413,13 @@ impl Overlay {
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
-                    s.glass.pop_out(motion.popover().mul_f32(0.8))?;
+                    s.glass.pop_out(motion.popover().mul_f32(0.8));
                     self.leaving.push((s, None));
                 }
                 (None, None) => {}
             }
         }
-        self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
+        self.haul(st, motion, shown.cargo.as_ref(), dirty);
         if self.cargo.is_none() {
             self.pictures(motion);
         }
@@ -455,13 +451,13 @@ impl Overlay {
             (None, Some((what, r))) => {
                 // At once: it takes the place of what the pointer was on.
                 let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0))?;
-                self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                self.panels.add_top(&s.glass.root);
                 s.glass.show()?;
                 self.cargo = Some(s);
             }
             (Some(_), None) => {
                 let s = self.cargo.take().unwrap();
-                s.glass.pop_out(motion.popover())?;
+                s.glass.pop_out(motion.popover());
                 self.leaving.push((s, None));
                 self.thumbs.clear();
             }
@@ -481,21 +477,21 @@ impl Overlay {
                     let accent = st.pal.accent;
                     let f = [Frame::new(&self.gfx, size, (2.0 * k).round(), accent)?, Frame::new(&self.gfx, size, 0.0, accent.alpha(0.12))?];
                     for f in &f {
-                        self.panels.Children()?.InsertAtBottom(&f.visual)?;
+                        self.panels.add_bottom(&f.visual);
                     }
                     self.target = Some(f);
                 }
                 for f in self.target.iter().flatten() {
                     // It opens out of the picture.
                     if let (None, Some((_, r))) = (f.at(), &card) {
-                        f.go(px(*r, k), 15.0 * k, None, motion.popover())?;
+                        f.go(px(*r, k), 15.0 * k, None, motion.popover());
                     }
-                    f.go(to, 11.0 * k, motion.follow(), motion.popover())?;
+                    f.go(to, 11.0 * k, motion.follow(), motion.popover());
                 }
             }
             (None, Some(t)) => {
                 for f in t {
-                    f.hide(motion.popover())?;
+                    f.hide(motion.popover());
                 }
             }
             (None, None) => {}
@@ -744,13 +740,13 @@ impl Overlay {
             let (w, h) = ((size.0 * k).round(), (size.1 * k).round());
             // By its lower part, so that the place it goes to can be seen.
             let v = Held::new(&self.gfx, b, (w, h), (w / 2.0, h * 0.86), k, motion.follow())?;
-            self.panels.Children()?.InsertAtTop(&v.root)?;
+            self.panels.add_top(&v.root);
             self.held = Some(v);
             // Over windows that stay on top as well.
             self.raise();
         }
         let v = self.held.as_ref().unwrap();
-        v.at((at.0 - self.m.x) as f32, (at.1 - self.m.y) as f32)?;
+        v.at((at.0 - self.m.x) as f32, (at.1 - self.m.y) as f32);
         v.lean(lean, motion.swing())
     }
     /// The button is up. What was held goes into the program below, or is gone at once.
@@ -764,7 +760,7 @@ impl Overlay {
     }
     pub fn end_flight(&mut self) -> bool {
         let Some(v) = self.shot_flight.take() else { return false };
-        let _ = self.panels.Children().and_then(|c| c.Remove(&v));
+            self.panels.remove(&v);
         true
     }
     /// The picture of a screenshot flies from the pointer into the pill. Says when it is there; `None`
@@ -784,7 +780,7 @@ impl Overlay {
         let on = |at: i32, size: f32, all: i32| (at as f32 - size / 2.0).clamp(12.0 * k, (all as f32 - size - 12.0 * k).max(12.0 * k));
         let from = rect(on(at.0 - self.m.x, w, self.m.w), on(at.1 - self.m.y, h, self.m.h), w, h);
         let v = smooth_compose::play::fly(&self.gfx, b, k, from, to, views::bar::SHOT_ROUND * k, f.fresh, time).ok()?;
-        self.panels.Children().and_then(|c| c.InsertAtTop(&v)).ok()?;
+        self.panels.add_top(&v);
         self.shot_flight = Some(v);
         Some(time)
     }
@@ -816,10 +812,10 @@ impl Overlay {
             // A surface on its way out lives until its glass is hidden.
             let keep = s.glass.leaving();
             if !keep {
-                let _ = match c {
-                    Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
-                    None => self.panels.Children().and_then(|k| k.Remove(&s.glass.root)),
-                };
+                match c {
+                    Some(c) => self.bars.remove(&c.visual),
+                    None => self.panels.remove(&s.glass.root),
+                }
             }
             keep
         });
@@ -832,7 +828,7 @@ impl Overlay {
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
-                let _ = panels.Children().and_then(|c| c.Remove(v));
+                panels.remove(v);
             }
             now < *t
         });
@@ -852,6 +848,80 @@ impl Overlay {
             win::raise(self.input);
         }
     }
+    pub fn mark_dirty(&mut self) {
+        self.needs_present = true;
+    }
+    pub fn needs_present(&self) -> bool {
+        self.needs_present
+    }
+    /// Composite only the dirty bounding box (union of current and previous visible bounds)
+    /// and blit it to the X11 overlay window.
+    pub fn present(&mut self, now: Instant, force: bool) {
+        if self.m.w <= 0 || self.m.h <= 0 {
+            return;
+        }
+        if self.side == Side::Gone {
+            if let Some((ox, oy, ow, oh)) = self.prev_bounds.take() {
+                let zeros = vec![0u8; (ow * oh * 4) as usize];
+                win::present_rect(self.show, ox, oy, ow, oh, &zeros);
+            }
+            self.needs_present = false;
+            return;
+        }
+        let anim = scene::has_active(&self.root, now);
+        if !force && !self.needs_present && !anim {
+            return;
+        }
+        let sw = self.m.w as u32;
+        let sh = self.m.h as u32;
+        let items: Vec<(isize, Rect, f32)> = self.thumbs.items().to_vec();
+        let mut live_thumbs: Vec<(Rect, f32, Rc<Bitmap>)> = Vec::with_capacity(items.len());
+        let mut cur = scene::visible_bounds(&self.root, sw, sh, now);
+        for (src, r, rad) in items {
+            if let Some(bmp) = self.thumbs.capture(src, r.w.max(1.0) as u32, r.h.max(1.0) as u32) {
+                let tx0 = (r.x.floor() as i32).max(0);
+                let ty0 = (r.y.floor() as i32).max(0);
+                let tx1 = (r.right().ceil() as i32).min(sw as i32);
+                let ty1 = (r.bottom().ceil() as i32).min(sh as i32);
+                if tx1 > tx0 && ty1 > ty0 {
+                    cur = union_region(cur, Some((tx0, ty0, (tx1 - tx0) as u32, (ty1 - ty0) as u32)));
+                }
+                live_thumbs.push((r, rad, bmp));
+            }
+        }
+        let dirty = union_region(cur, self.prev_bounds);
+        if let Some((dx, dy, dw, dh)) = dirty {
+            let bgra = scene::composite_region_bgra(
+                &self.root,
+                sw,
+                sh,
+                (dx, dy, dw, dh),
+                self.bg_wall.as_deref(),
+                &live_thumbs,
+                now,
+            );
+            win::present_rect(self.show, dx, dy, dw, dh, &bgra);
+        }
+        self.prev_bounds = cur;
+        self.needs_present = false;
+    }
+    pub fn animating(&self, now: Instant) -> bool {
+        scene::has_active(&self.root, now)
+    }
+}
+
+fn union_region(a: Option<(i32, i32, u32, u32)>, b: Option<(i32, i32, u32, u32)>) -> Option<(i32, i32, u32, u32)> {
+    match (a, b) {
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some((ax, ay, aw, ah)), Some((bx, by, bw, bh))) => {
+            let x0 = ax.min(bx);
+            let y0 = ay.min(by);
+            let x1 = (ax + aw as i32).max(bx + bw as i32);
+            let y1 = (ay + ah as i32).max(by + bh as i32);
+            Some((x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32))
+        }
+        (None, None) => None,
+    }
 }
 
 impl Drop for Overlay {
@@ -861,7 +931,9 @@ impl Drop for Overlay {
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
         win::destroy(self.input);
-        win::destroy(self.show);
+        if self.show != self.input {
+            win::destroy(self.show);
+        }
     }
 }
 

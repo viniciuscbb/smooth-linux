@@ -1,4 +1,4 @@
-//! Everything the shell asks of Windows, one module per feature.
+//! Everything the shell asks of Linux (Zorin OS / GNOME Shell / X11), one module per feature.
 //!
 //! Slow or blocking calls run on worker threads and report back through a `Post` closure.
 //! Nothing here knows about the interface.
@@ -28,4 +28,5 @@ use std::sync::Arc;
 /// How a worker thread reports back.
 pub type Post<T> = Arc<dyn Fn(T) + Send + Sync>;
 
-pub use windows::core::{Error, Result};
+pub type Error = String;
+pub type Result<T> = std::result::Result<T, Error>;

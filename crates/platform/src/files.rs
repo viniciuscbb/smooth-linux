@@ -1,58 +1,53 @@
-//! Finding files through the index Windows already keeps. Nothing is indexed here.
-use windows::core::*;
-use windows::Storage::Search::*;
-use windows::Storage::*;
+//! Fast bounded file search under `$HOME` (skipping heavy hidden/build directories).
+use crate::Result;
+use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub name: String,
     pub path: String,
     pub folder: bool,
 }
 
-/// Files and folders under the user's profile whose name contains every word of `query`.
-pub fn search(query: &str, max: usize) -> Result<Vec<Hit>> {
-    let Some((home, names)) = home().zip(names(query)) else { return Ok(vec![]) };
-    find(&home, &names, max)
-}
-/// The same everywhere else, for those who let Windows index more than their own folders. A disk it does not index has
-/// nothing to say, and says so at once.
-pub fn elsewhere(query: &str, max: usize) -> Vec<Hit> {
-    let Some((home, names)) = home().zip(names(query)) else { return vec![] };
-    let filter = format!("{names} AND NOT System.ItemPathDisplay:~<\"{home}\\\"");
-    let mut out = vec![];
-    for disk in crate::stats::fixed() {
-        if out.len() < max {
-            out.extend(find(&format!("{disk}:\\"), &filter, max - out.len()).unwrap_or_default());
+const SKIP: &[&str] = &[".git", "node_modules", "target", ".cache", "__pycache__", ".cargo", ".rustup", ".local", ".npm", ".nvm", ".vscode"];
+
+fn walk(dir: &Path, needle: &str, depth: usize, visited: &mut usize, out: &mut Vec<Hit>, max: usize) {
+    if out.len() >= max || depth > 5 || *visited > 6000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        if out.len() >= max || *visited > 6000 {
+            return;
+        }
+        *visited += 1;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || SKIP.contains(&name.as_str()) {
+            continue;
+        }
+        let path = e.path();
+        let folder = e.file_type().is_ok_and(|t| t.is_dir());
+        if name.to_lowercase().contains(needle) {
+            out.push(Hit { name, path: path.to_string_lossy().into_owned(), folder });
+        }
+        if folder {
+            walk(&path, needle, depth + 1, visited, out, max);
         }
     }
-    out
 }
 
-/// What programs keep for themselves, and shortcuts to apps, which are found as apps.
-const OF_NO_USE: [&str; 2] = [r"\AppData\", r"\Start Menu\"];
+pub fn search(query: &str, max: usize) -> Result<Vec<Hit>> {
+    let q = query.trim().to_lowercase();
+    if q.len() < 2 {
+        return Ok(vec![]);
+    }
+    let Some(home) = crate::util::home_dir() else { return Ok(vec![]) };
+    let mut out = vec![];
+    let mut visited = 0usize;
+    walk(&home, &q, 0, &mut visited, &mut out, max);
+    Ok(out)
+}
 
-fn home() -> Option<String> {
-    std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty())
-}
-/// The question to the index: every word somewhere in the name.
-fn names(query: &str) -> Option<String> {
-    let words: Vec<String> = query.split_whitespace().map(|w| w.replace(['"', '*', '(', ')', ':'], "")).filter(|w| !w.is_empty()).collect();
-    (!words.is_empty()).then(|| words.iter().map(|w| format!("System.FileName:~=\"{w}\"")).collect::<Vec<_>>().join(" AND "))
-}
-fn find(dir: &str, filter: &str, max: usize) -> Result<Vec<Hit>> {
-    let o = QueryOptions::new()?;
-    o.SetFolderDepth(FolderDepth::Deep)?;
-    o.SetIndexerOption(IndexerOption::OnlyUseIndexer)?;
-    o.SetUserSearchFilter(&HSTRING::from(filter))?;
-    let sort = o.SortOrder()?;
-    sort.Clear()?;
-    sort.Append(&SortEntry { PropertyName: h!("System.DateModified").clone(), AscendingOrder: false })?;
-    let dir = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(dir))?.join()?;
-    let items = dir.CreateItemQueryWithOptions(&o)?.GetItemsAsync(0, max as u32)?.join()?;
-    Ok(items
-        .into_iter()
-        .filter_map(|i| Some(Hit { name: i.Name().ok()?.to_string(), path: i.Path().ok()?.to_string(), folder: i.IsOfType(StorageItemTypes::Folder).unwrap_or(false) }))
-        .filter(|h| !h.path.is_empty() && !OF_NO_USE.iter().any(|p| h.path.contains(p)))
-        .collect())
+pub fn elsewhere(_query: &str, _max: usize) -> Vec<Hit> {
+    vec![]
 }

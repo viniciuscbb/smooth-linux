@@ -29,9 +29,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
-use windows::core::Result;
-use windows::Win32::System::WinRT::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
+use smooth_platform::Result;
 
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,30 +357,42 @@ impl App {
     }
 
     pub fn main_loop(&mut self) {
+        let mut first = true;
+        let frame_budget = Duration::from_millis(16);
+        let mut last_present = Instant::now() - Duration::from_secs(1);
         while !self.quit {
-            let next = self.settle();
-            // The compositor sends what was changed from inside `GetMessageW`. Waiting in any
-            // other way, however similar, leaves its changes lying around until something else happens.
-            unsafe {
-                let mut m = MSG::default();
-                let due = next.is_some_and(|t| t <= Instant::now());
-                if !due {
-                    let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32 + 1);
-                    SetTimer(Some(util::hwnd(self.host)), 1, ms, None);
-                    if !GetMessageW(&mut m, None, 0, 0).as_bool() {
-                        self.quit = true;
-                    }
-                    // Without this the key that wakes us up types nothing.
-                    let _ = TranslateMessage(&m);
-                    DispatchMessageW(&m);
+            let had_dirty = self.dirty != 0;
+            let mut next = self.settle();
+            let now = Instant::now();
+            if had_dirty {
+                for o in &mut self.screens {
+                    o.mark_dirty();
                 }
-                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                    if m.message == WM_QUIT {
-                        self.quit = true;
+            }
+            let animating = self.screens.iter().any(|o| o.animating(now));
+            let any_want_present = first || animating || self.screens.iter().any(|o| o.needs_present());
+            if any_want_present {
+                if first || now.duration_since(last_present) >= frame_budget {
+                    for o in &mut self.screens {
+                        o.present(now, first);
                     }
-                    let _ = TranslateMessage(&m);
-                    DispatchMessageW(&m);
+                    last_present = now;
+                    first = false;
+                    if animating {
+                        let frame = now + frame_budget;
+                        next = Some(next.map_or(frame, |n| n.min(frame)));
+                    }
+                } else {
+                    let frame = last_present + frame_budget;
+                    next = Some(next.map_or(frame, |n| n.min(frame)));
                 }
+            }
+            let due = next.is_some_and(|t| t <= Instant::now());
+            if !due {
+                let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32 + 1);
+                win::wait_events(ms);
+            } else {
+                win::pump_x11();
             }
             while let Some(e) = win::next() {
                 self.event(e);
@@ -1264,8 +1274,11 @@ impl App {
         let mut owner = HashMap::new();
         for w in &list {
             let own = smooth_core::tasks::own_shortcut(&w.aumid, &st.shortcuts, &apps).map(str::to_string);
-            let app = || smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone());
-            let id = own.or_else(app).unwrap_or_else(|| {
+            let matched = || {
+                os::apps::match_window(&w.aumid, &w.exe, &w.title)
+                    .or_else(|| smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone()))
+            };
+            let id = own.or_else(matched).unwrap_or_else(|| {
                 // A pinned program that is not in the app list goes by its path.
                 if !w.exe.is_empty() {
                     w.exe.clone()
@@ -1273,6 +1286,10 @@ impl App {
                     w.aumid.clone()
                 }
             });
+            wins::remember_window(&id, w.hwnd);
+            if st.icons.borrow().get(&id).is_some_and(|v| v.is_none()) {
+                st.icons.borrow_mut().remove(&id);
+            }
             owner.insert(w.hwnd, id);
         }
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
@@ -1909,7 +1926,7 @@ impl App {
     fn timer_done(&mut self) {
         let Some(t) = self.st.timer.take() else { return };
         unsafe {
-            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+            // timer done
         }
         let len = smooth_core::date::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
@@ -2028,6 +2045,7 @@ impl App {
         keys::stop();
         tray::stop();
         self.screens.clear();
+        win::cleanup_ipc();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
         }
@@ -2046,12 +2064,6 @@ impl App {
 
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
-    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-    // Animations need it for as long as the thread runs.
-    let _queue =
-        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
-    // For dragging things onto the bar.
-    unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
     App::new(run)?.main_loop();
     Ok(())
 }

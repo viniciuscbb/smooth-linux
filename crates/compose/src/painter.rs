@@ -1,20 +1,17 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
-//! All coordinates are device-independent pixels.
+//! All coordinates are device-independent pixels, rasterised with `tiny-skia` + `cosmic-text`.
 use crate::gfx::Gfx;
+use crate::icons;
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use windows::core::*;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows_numerics::{Matrix3x2, Vector2};
-
-const ICONS: &str = "Segoe Fluent Icons";
-const ICONS_FALLBACK: &str = "Segoe MDL2 Assets";
+use tiny_skia::{
+    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint,
+    PathBuilder, Pixmap, PixmapPaint, Point, SpreadMode, Stroke, Transform,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Align {
@@ -34,425 +31,584 @@ pub struct TextStyle {
     pub wrap: bool,
 }
 
-type Key = (u32, u16, Align, bool, bool);
-
-/// Fonts; the same for every device.
-pub struct Shared {
-    dwrite: IDWriteFactory,
-    formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
-    family: RefCell<(HSTRING, HSTRING)>,
-    round: ID2D1StrokeStyle,
-    /// Figures of equal width, so clocks and percentages do not wobble.
-    tabular: IDWriteTypography,
-    widths: RefCell<Widths>,
-}
-
 /// The size of a line of text, by its text, size and weight.
 type Widths = HashMap<(String, u32, u16), (f32, f32)>;
 
+/// Fonts; shared across the whole process.
+pub struct Shared {
+    pub(crate) fonts: RefCell<FontSystem>,
+    pub(crate) swash: RefCell<SwashCache>,
+    family: RefCell<Option<String>>,
+    widths: RefCell<Widths>,
+}
+
 impl Shared {
-    pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
-        unsafe {
-            let cap = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 1.0, ..Default::default() };
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let tabular = dwrite.CreateTypography()?;
-            tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
-            Ok(Self {
-                dwrite,
-                tabular,
-                widths: Default::default(),
-                formats: Default::default(),
-                family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
-                round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
-            })
-        }
+    pub(crate) fn new() -> crate::Result<Self> {
+        let fonts = FontSystem::new();
+        let has_inter = fonts.db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case("Inter")));
+        let default_fam = if has_inter { Some("Inter".to_string()) } else { None };
+        Ok(Self {
+            fonts: RefCell::new(fonts),
+            swash: RefCell::new(SwashCache::new()),
+            family: RefCell::new(default_fam),
+            widths: RefCell::new(HashMap::new()),
+        })
     }
-    /// Empty name: the system's own typeface.
+    /// Empty name: use the system default sans-serif typeface (`Inter` if installed).
     pub fn set_family(&self, name: &str) {
-        let sys = name.is_empty() || !self.has_family(name);
-        *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
-        self.formats.borrow_mut().clear();
+        let resolved = if name.is_empty() || !self.has_family(name) {
+            if self.has_family("Inter") { Some("Inter".to_string()) } else { None }
+        } else {
+            Some(name.to_string())
+        };
+        *self.family.borrow_mut() = resolved;
         self.widths.borrow_mut().clear();
     }
     pub fn has_family(&self, name: &str) -> bool {
-        unsafe {
-            let mut c = None;
-            let (mut i, mut ok) = (0, BOOL(0));
-            self.dwrite.GetSystemFontCollection(&mut c, false).is_ok() && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok()) && ok.as_bool()
-        }
+        self.fonts.borrow().db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
     }
-    fn format(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool) -> Result<IDWriteTextFormat> {
-        let key = ((size * 100.0) as u32, weight, align, wrap, icon);
-        if let Some(f) = self.formats.borrow().get(&key) {
-            return Ok(f.clone());
-        }
-        unsafe {
-            let fam = self.family.borrow();
-            let name = if icon {
-                HSTRING::from(if self.has_family(ICONS) { ICONS } else { ICONS_FALLBACK })
-            } else if size >= 18.0 {
-                fam.1.clone()
-            } else {
-                fam.0.clone()
-            };
-            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
-            f.SetTextAlignment(match align {
-                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            })?;
-            f.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER })?;
-            f.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
-            if !icon {
-                let dots = self.dwrite.CreateEllipsisTrimmingSign(&f)?;
-                f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots)?;
-            }
-            self.formats.borrow_mut().insert(key, f.clone());
-            Ok(f)
-        }
+    fn make_attrs<'a>(family: &'a Option<String>, weight: u16) -> Attrs<'a> {
+        let fam = match family.as_deref() {
+            Some(n) => Family::Name(n),
+            None => Family::SansSerif,
+        };
+        Attrs::new().family(fam).weight(Weight(weight.clamp(100, 900)))
     }
-    fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
-        unsafe {
-            let f = self.format(size, weight, Align::Left, wrap.is_some(), false)?;
-            let l = self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, wrap.unwrap_or(1e5), 1e5)?;
-            l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
-            Ok(l)
+    fn layout_buffer(&self, text: &str, size: f32, weight: u16, wrap_w: Option<f32>) -> (Buffer, f32, f32) {
+        let size = size.max(1.0);
+        let line_h = (size * 1.32).max(1.0);
+        let mut fonts = self.fonts.borrow_mut();
+        let fam = self.family.borrow().clone();
+        let mut buf = Buffer::new(&mut fonts, Metrics::new(size, line_h));
+        buf.set_wrap(&mut fonts, if wrap_w.is_some() { Wrap::Word } else { Wrap::None });
+        buf.set_size(&mut fonts, Some(wrap_w.unwrap_or(1e5)), Some(1e5));
+        buf.set_text(&mut fonts, text, Self::make_attrs(&fam, weight), Shaping::Advanced);
+        buf.shape_until_scroll(&mut fonts, false);
+        let mut max_w = 0.0f32;
+        let mut lines = 0usize;
+        for run in buf.layout_runs() {
+            max_w = max_w.max(run.line_w);
+            lines += 1;
         }
+        let total_h = (lines.max(1) as f32) * line_h;
+        (buf, max_w, total_h)
     }
     /// Width and height of one line, or of a wrapped paragraph.
     pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
-        let key = (text.to_string(), (size * 100.0) as u32, weight);
-        if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
-            return *m;
+        if text.is_empty() {
+            return (0.0, size * 1.32);
         }
-        let mut m = DWRITE_TEXT_METRICS::default();
-        let Ok(()) = self.layout(text, size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
-        let out = (m.widthIncludingTrailingWhitespace, m.height);
+        if icons::is_weather_glyph(text) {
+            return (size * 1.15, size * 1.15);
+        }
+        let key = (text.to_string(), (size * 100.0) as u32, weight);
         if wrap.is_none() {
-            let mut w = self.widths.borrow_mut();
-            if w.len() > 2000 {
-                w.clear();
+            if let Some(m) = self.widths.borrow().get(&key) {
+                return *m;
             }
-            w.insert(key, out);
+        }
+        let (_, w, h) = self.layout_buffer(text, size, weight, wrap);
+        let out = (w, h);
+        if wrap.is_none() {
+            let mut cache = self.widths.borrow_mut();
+            if cache.len() > 2000 {
+                cache.clear();
+            }
+            cache.insert(key, out);
         }
         out
     }
-    /// Which character is at `x`.
+    /// Which character index is at `x` (in device-independent pixels).
     pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32) -> usize {
-        unsafe {
-            let (mut trail, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
-            let Ok(l) = self.layout(text, size, weight, None) else { return 0 };
-            if l.HitTestPoint(x, 1.0, &mut trail, &mut inside, &mut m).is_err() {
-                return 0;
-            }
-            let u16s = m.textPosition as usize + if trail.as_bool() { m.length as usize } else { 0 };
-            let mut n = 0;
-            text.chars()
-                .take_while(|c| {
-                    n += c.len_utf16();
-                    n <= u16s
-                })
-                .count()
+        if text.is_empty() || x <= 0.0 {
+            return 0;
         }
+        let (buf, _, _) = self.layout_buffer(text, size, weight, None);
+        if let Some(run) = buf.layout_runs().next() {
+            for g in run.glyphs.iter() {
+                if x < g.x + g.w * 0.5 {
+                    return text[..g.start.min(text.len())].chars().count();
+                }
+            }
+        }
+        text.chars().count()
     }
 }
 
-/// An image in main memory; uploaded once per device.
+/// An image in main memory, premultiplied BGRA (matching upstream contract).
 pub struct Bitmap {
     pub w: u32,
     pub h: u32,
     /// Premultiplied BGRA.
     pub bgra: Vec<u8>,
-    gpu: RefCell<Option<(u64, ID2D1Bitmap1)>>,
+    rgba: RefCell<Option<Rc<Pixmap>>>,
 }
 
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None) })
+        Rc::new(Bitmap { w, h, bgra, rgba: RefCell::new(None) })
+    }
+    pub(crate) fn pixmap(&self) -> Option<Rc<Pixmap>> {
+        let mut slot = self.rgba.borrow_mut();
+        if let Some(pm) = slot.as_ref() {
+            return Some(Rc::clone(pm));
+        }
+        if self.w == 0 || self.h == 0 {
+            return None;
+        }
+        let mut rgba = self.bgra.clone();
+        crate::effect::swap_rb(&mut rgba);
+        let size = tiny_skia::IntSize::from_wh(self.w, self.h)?;
+        let pm = Rc::new(Pixmap::from_vec(rgba, size)?);
+        *slot = Some(Rc::clone(&pm));
+        Some(pm)
     }
 }
 
 pub struct Painter<'a> {
-    dc: &'a ID2D1DeviceContext,
-    gfx: &'a Gfx,
-    base: Matrix3x2,
+    pub(crate) pm: RefCell<&'a mut Pixmap>,
+    pub(crate) shared: &'a Shared,
+    origin: (f32, f32),
     pub scale: f32,
     pub size: (f32, f32),
-    /// What can be seen of the area; anything outside is not worth drawing.
     seen: Rect,
     clips: Vec<Rect>,
+    clip_mask: Option<Mask>,
 }
 
-fn c(v: Color) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: v.r, g: v.g, b: v.b, a: v.a }
+fn sk_col(v: Color) -> tiny_skia::Color {
+    tiny_skia::Color::from_rgba(v.r.clamp(0.0, 1.0), v.g.clamp(0.0, 1.0), v.b.clamp(0.0, 1.0), v.a.clamp(0.0, 1.0))
+        .unwrap_or(tiny_skia::Color::TRANSPARENT)
 }
-fn r(v: Rect) -> D2D_RECT_F {
-    D2D_RECT_F { left: v.x, top: v.y, right: v.right(), bottom: v.bottom() }
-}
-fn v2(x: f32, y: f32) -> Vector2 {
-    Vector2 { X: x, Y: y }
+
+fn solid_paint(col: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(sk_col(col));
+    p.anti_alias = true;
+    p
 }
 
 impl<'a> Painter<'a> {
-    pub(crate) fn new(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32)) -> Self {
-        unsafe {
-            dc.SetTransform(&base);
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        }
-        Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![] }
+    pub(crate) fn new(pm: &'a mut Pixmap, _gfx: &'a Gfx, scale: f32, size: (f32, f32)) -> Self {
+        Self::with_shared(pm, &_gfx.shared, scale, size)
+    }
+    pub(crate) fn with_shared(pm: &'a mut Pixmap, shared: &'a Shared, scale: f32, size: (f32, f32)) -> Self {
+        Self { pm: RefCell::new(pm), shared, origin: (0.0, 0.0), scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![], clip_mask: None }
     }
     pub fn shared(&self) -> &'a Shared {
-        &self.gfx.shared
+        self.shared
     }
     pub fn area(&self) -> Rect {
         rect(0.0, 0.0, self.size.0, self.size.1)
     }
-    /// Whether any of `a` shows.
     pub fn sees(&self, a: Rect) -> bool {
         a.x < self.seen.right() && a.right() > self.seen.x && a.y < self.seen.bottom() && a.bottom() > self.seen.y
     }
-    fn brush(&self, col: Color) -> Option<ID2D1SolidColorBrush> {
-        unsafe { self.dc.CreateSolidColorBrush(&c(col), None).ok() }
+    fn tf(&self) -> Transform {
+        Transform::from_scale(self.scale, self.scale).pre_translate(self.origin.0, self.origin.1)
     }
-    fn gradient(&self, stops: &[(f32, Color)], a: (f32, f32), b: (f32, f32)) -> Option<ID2D1LinearGradientBrush> {
-        unsafe {
-            let s: Vec<_> = stops.iter().map(|s| D2D1_GRADIENT_STOP { position: s.0, color: c(s.1) }).collect();
-            let col = self.dc.cast::<ID2D1RenderTarget>().ok()?.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
-            self.dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(a.0, a.1), endPoint: v2(b.0, b.1) }, None, &col).ok()
+    fn rebuild_mask(&mut self) {
+        if self.clips.is_empty() {
+            self.clip_mask = None;
+            return;
         }
+        let mut inter = self.clips[0];
+        for r in &self.clips[1..] {
+            let x0 = inter.x.max(r.x);
+            let y0 = inter.y.max(r.y);
+            let x1 = inter.right().min(r.right());
+            let y1 = inter.bottom().min(r.bottom());
+            inter = rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+        }
+        let (pw, ph) = {
+            let pm = self.pm.borrow();
+            (pm.width(), pm.height())
+        };
+        let Some(mut mask) = Mask::new(pw, ph) else {
+            self.clip_mask = None;
+            return;
+        };
+        if inter.w > 0.0 && inter.h > 0.0 {
+            if let Some(p) = tiny_skia::Rect::from_xywh(
+                inter.x * self.scale,
+                inter.y * self.scale,
+                inter.w * self.scale,
+                inter.h * self.scale,
+            )
+            .map(PathBuilder::from_rect)
+            {
+                mask.fill_path(&p, FillRule::Winding, false, Transform::identity());
+            }
+        }
+        self.clip_mask = Some(mask);
     }
     pub fn fill(&self, a: Rect, radius: f32, col: Color) {
         if col.a <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
-        let q = radius.min(a.w / 2.0).min(a.h / 2.0);
-        if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
+        if let Some(path) = icons::rounded_rect(a.x, a.y, a.w, a.h, radius) {
+            self.pm.borrow_mut().fill_path(&path, &solid_paint(col), FillRule::Winding, self.tf(), self.clip_mask.as_ref());
         }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
-        let q = radius.min(a.w / 2.0).min(a.h / 2.0);
-        let end = if horizontal { (a.right(), a.y) } else { (a.x, a.bottom()) };
-        if let Some(b) = self.gradient(stops, (a.x, a.y), end) {
-            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
+        if a.w <= 0.0 || a.h <= 0.0 || stops.is_empty() || !self.sees(a) {
+            return;
+        }
+        let end = if horizontal { Point::from_xy(a.right(), a.y) } else { Point::from_xy(a.x, a.bottom()) };
+        let gstops: Vec<_> = stops.iter().map(|(pos, col)| GradientStop::new(pos.clamp(0.0, 1.0), sk_col(*col))).collect();
+        let Some(shader) = LinearGradient::new(Point::from_xy(a.x, a.y), end, gstops, SpreadMode::Pad, Transform::identity()) else {
+            return;
+        };
+        if let Some(path) = icons::rounded_rect(a.x, a.y, a.w, a.h, radius) {
+            let mut paint = Paint::default();
+            paint.shader = shader;
+            paint.anti_alias = true;
+            self.pm.borrow_mut().fill_path(&path, &paint, FillRule::Winding, self.tf(), self.clip_mask.as_ref());
         }
     }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
-        let a = a.inset(width / 2.0, width / 2.0);
-        let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
-        if let Some(b) = self.brush(col) {
-            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
+        if col.a <= 0.0 || width <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let a = a.inset(width * 0.5, width * 0.5);
+        let q = (radius - width * 0.5).max(0.0);
+        if let Some(path) = icons::rounded_rect(a.x, a.y, a.w, a.h, q) {
+            let st = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+            self.pm.borrow_mut().stroke_path(&path, &solid_paint(col), &st, self.tf(), self.clip_mask.as_ref());
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
-        if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
+        if col.a <= 0.0 || radius <= 0.0 {
+            return;
+        }
+        if let Some(path) = PathBuilder::from_circle(x, y, radius) {
+            self.pm.borrow_mut().fill_path(&path, &solid_paint(col), FillRule::Winding, self.tf(), self.clip_mask.as_ref());
         }
     }
-    fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
-        unsafe {
-            let g = self.gfx.factory.CreatePathGeometry().ok()?;
-            let s = g.Open().ok()?;
-            build(&s);
-            s.Close().ok()?;
-            Some(g)
-        }
-    }
-    /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
-    #[allow(clippy::too_many_arguments)]
     pub fn arc(&self, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: Color) {
-        let len = (to - from).clamp(0.0, 1.0);
-        if len <= 0.002 {
+        if col.a <= 0.0 || radius <= 0.0 || width <= 0.0 || (to - from).abs() < 1e-4 {
             return;
         }
-        if len >= 0.999 {
-            if let Some(b) = self.brush(col) {
-                unsafe { self.dc.DrawEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b, width, None) }
+        let steps = (((to - from).abs() * 32.0).ceil() as usize).max(8);
+        let mut pb = PathBuilder::new();
+        for i in 0..=steps {
+            let a = from + (to - from) * (i as f32 / steps as f32);
+            let px = x + radius * a.cos();
+            let py = y + radius * a.sin();
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
             }
-            return;
         }
-        let at = |t: f32| {
-            let (s, c) = (t * std::f32::consts::TAU).sin_cos();
-            v2(x + radius * s, y - radius * c)
-        };
-        let g = self.path(|s| unsafe {
-            s.BeginFigure(at(from), D2D1_FIGURE_BEGIN_HOLLOW);
-            s.AddArc(&D2D1_ARC_SEGMENT {
-                point: at(from + len),
-                size: D2D_SIZE_F { width: radius, height: radius },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: if len > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-            });
-            s.EndFigure(D2D1_FIGURE_END_OPEN);
-        });
-        if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+        if let Some(path) = pb.finish() {
+            let st = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+            self.pm.borrow_mut().stroke_path(&path, &solid_paint(col), &st, self.tf(), self.clip_mask.as_ref());
         }
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn ring(&self, x: f32, y: f32, radius: f32, width: f32, value: f32, col: Color, track: Color) {
-        self.arc(x, y, radius, width, 0.0, 1.0, track);
-        self.arc(x, y, radius, width, 0.0, value.clamp(0.0, 1.0), col);
+        let start = -std::f32::consts::FRAC_PI_2;
+        if let Some(path) = PathBuilder::from_circle(x, y, radius) {
+            let st = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
+            self.pm.borrow_mut().stroke_path(&path, &solid_paint(track), &st, self.tf(), self.clip_mask.as_ref());
+        }
+        let v = value.clamp(0.0, 1.0);
+        if v > 0.005 {
+            self.arc(x, y, radius, width, start, start + v * std::f32::consts::TAU, col);
+        }
     }
-    /// A smooth line through `values` (0..=1, left to right), optionally with a soft fill below.
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
-        if values.len() < 2 {
+        if values.len() < 2 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
-        let step = a.w / (values.len() - 1) as f32;
-        let p = |i: usize| (a.x + i as f32 * step, a.bottom() - values[i].clamp(0.0, 1.0) * a.h);
-        let curve = |s: &ID2D1GeometrySink| unsafe {
-            for i in 1..values.len() {
-                let (p0, p1) = (p(i - 1), p(i));
-                let mx = (p0.0 + p1.0) / 2.0;
-                s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(mx, p0.1), point2: v2(mx, p1.1), point3: v2(p1.0, p1.1) });
-            }
-        };
+        let dx = a.w / (values.len() - 1) as f32;
+        let pt = |i: usize, v: f32| (a.x + i as f32 * dx, a.bottom() - v.clamp(0.0, 1.0) * a.h);
         if fill {
-            let g = self.path(|s| unsafe {
-                s.BeginFigure(v2(a.x, a.bottom()), D2D1_FIGURE_BEGIN_FILLED);
-                s.AddLine(v2(p(0).0, p(0).1));
-                curve(s);
-                s.AddLine(v2(a.right(), a.bottom()));
-                s.EndFigure(D2D1_FIGURE_END_CLOSED);
-            });
-            if let (Some(g), Some(b)) = (g, self.gradient(&[(0.0, col.alpha(col.a * 0.35)), (1.0, col.alpha(0.0))], (a.x, a.y), (a.x, a.bottom()))) {
-                unsafe { self.dc.FillGeometry(&g, &b, None) }
+            let mut pb = PathBuilder::new();
+            pb.move_to(a.x, a.bottom());
+            for (i, &v) in values.iter().enumerate() {
+                let (px, py) = pt(i, v);
+                pb.line_to(px, py);
+            }
+            pb.line_to(a.right(), a.bottom());
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let gstops = vec![
+                    GradientStop::new(0.0, sk_col(col.alpha(col.a * 0.28))),
+                    GradientStop::new(1.0, sk_col(col.alpha(0.0))),
+                ];
+                if let Some(shader) = LinearGradient::new(Point::from_xy(a.x, a.y), Point::from_xy(a.x, a.bottom()), gstops, SpreadMode::Pad, Transform::identity()) {
+                    let mut p = Paint::default();
+                    p.shader = shader;
+                    p.anti_alias = true;
+                    self.pm.borrow_mut().fill_path(&path, &p, FillRule::Winding, self.tf(), self.clip_mask.as_ref());
+                }
             }
         }
-        let g = self.path(|s| unsafe {
-            s.BeginFigure(v2(p(0).0, p(0).1), D2D1_FIGURE_BEGIN_HOLLOW);
-            curve(s);
-            s.EndFigure(D2D1_FIGURE_END_OPEN);
-        });
-        if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+        let mut pb = PathBuilder::new();
+        for (i, &v) in values.iter().enumerate() {
+            let (px, py) = pt(i, v);
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        if let Some(path) = pb.finish() {
+            let st = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+            self.pm.borrow_mut().stroke_path(&path, &solid_paint(col), &st, self.tf(), self.clip_mask.as_ref());
         }
     }
-    /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
-        if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
+        if s.is_empty() || t.color.a <= 0.0 || a.w <= 0.5 || a.h <= 0.5 || !self.sees(a) {
             return;
         }
-        let Some(b) = self.brush(t.color) else { return };
-        unsafe {
-            let sh = &self.gfx.shared;
-            let Ok(f) = sh.format(t.size, t.weight, t.align, t.wrap, false) else { return };
-            let utf: Vec<u16> = s.encode_utf16().collect();
-            let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
-            let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
-            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        // Custom vector weather symbols (sharp, no emoji font needed)
+        if icons::is_weather_glyph(s) {
+            let shifted = rect(a.x + self.origin.0, a.y + self.origin.1, a.w, a.h);
+            let icon_rect = match t.align {
+                Align::Left => rect(shifted.x, shifted.y, t.size.min(shifted.w), shifted.h),
+                Align::Center => shifted,
+                Align::Right => rect(shifted.right() - t.size.min(shifted.w), shifted.y, t.size.min(shifted.w), shifted.h),
+            };
+            icons::draw_weather(*self.pm.borrow_mut(), s, icon_rect, t.size * 1.05, t.color, self.scale);
+            return;
+        }
+        // Single PUA glyph passed through text()
+        if s.chars().count() == 1 {
+            if let Some(ch) = s.chars().next() {
+                if ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+                    self.icon(ch, a, t.size, t.color);
+                    return;
+                }
+            }
+        }
+        let k = self.scale;
+        let px_size = (t.size * k).max(1.0);
+        let line_h = (t.size * 1.32 * k).max(1.0);
+        let mut fonts = self.shared.fonts.borrow_mut();
+        let mut swash = self.shared.swash.borrow_mut();
+        let fam = self.shared.family.borrow().clone();
+        let attrs = Shared::make_attrs(&fam, t.weight);
+        let draw_str: String = if !t.wrap && a.w > 8.0 {
+            ellipsize(&mut fonts, s, attrs, px_size, line_h, a.w * k)
+        } else {
+            s.to_string()
+        };
+        let mut buf = Buffer::new(&mut fonts, Metrics::new(px_size, line_h));
+        buf.set_wrap(&mut fonts, if t.wrap { Wrap::Word } else { Wrap::None });
+        buf.set_size(&mut fonts, Some(a.w * k), Some(if t.wrap { a.h * k } else { 1e5 }));
+        buf.set_text(&mut fonts, &draw_str, attrs, Shaping::Advanced);
+        buf.shape_until_scroll(&mut fonts, false);
+
+        let lines_count = buf.layout_runs().count().max(1);
+        let base_y = if t.wrap {
+            (a.y + self.origin.1) * k
+        } else {
+            (a.y + self.origin.1) * k + (a.h * k - lines_count as f32 * line_h) * 0.5
+        };
+        let base_x = (a.x + self.origin.0) * k;
+        let mut pm = self.pm.borrow_mut();
+        let pm_w = pm.width();
+        let pm_h = pm.height();
+        let clip_x0 = ((a.x + self.origin.0) * k).floor().max(0.0) as i32;
+        let clip_y0 = ((a.y + self.origin.1) * k).floor().max(0.0) as i32;
+        let clip_x1 = ((a.right() + self.origin.0) * k).ceil().min(pm_w as f32) as i32;
+        let clip_y1 = ((a.bottom() + self.origin.1) * k).ceil().min(pm_h as f32) as i32;
+
+        let cr = (t.color.r.clamp(0.0, 1.0) * 255.0) as f32;
+        let cg = (t.color.g.clamp(0.0, 1.0) * 255.0) as f32;
+        let cb = (t.color.b.clamp(0.0, 1.0) * 255.0) as f32;
+        let ca = t.color.a.clamp(0.0, 1.0);
+        let pw = pm_w as i32;
+        let ph = pm_h as i32;
+        let mask_data = self.clip_mask.as_ref().map(|m| m.data());
+        let data = pm.data_mut();
+
+        for run in buf.layout_runs() {
+            let align_dx = match t.align {
+                Align::Left => 0.0,
+                Align::Center => (a.w * k - run.line_w) * 0.5,
+                Align::Right => a.w * k - run.line_w,
+            };
+            let line_top = base_y + run.line_top;
+            for glyph in run.glyphs.iter() {
+                let phys = glyph.physical((base_x + align_dx, line_top + run.line_y - run.line_top), 1.0);
+                let Some(img) = swash.get_image(&mut fonts, phys.cache_key) else { continue };
+                let gx = phys.x + img.placement.left;
+                let gy = phys.y - img.placement.top;
+                let iw = img.placement.width as i32;
+                let ih = img.placement.height as i32;
+                match img.content {
+                    cosmic_text::SwashContent::Mask => {
+                        for iy in 0..ih {
+                            let py = gy + iy;
+                            if py < clip_y0 || py >= clip_y1 || py < 0 || py >= ph {
+                                continue;
+                            }
+                            for ix in 0..iw {
+                                let px = gx + ix;
+                                if px < clip_x0 || px >= clip_x1 || px < 0 || px >= pw {
+                                    continue;
+                                }
+                                let idx = (py * pw + px) as usize;
+                                let mut cov = img.data[(iy * iw + ix) as usize] as f32 / 255.0;
+                                if let Some(md) = mask_data {
+                                    cov *= md[idx] as f32 / 255.0;
+                                }
+                                let sa = cov * ca;
+                                if sa <= 0.001 {
+                                    continue;
+                                }
+                                let o = idx * 4;
+                                let inv = 1.0 - sa;
+                                data[o] = (cr * sa + data[o] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 1] = (cg * sa + data[o + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 2] = (cb * sa + data[o + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 3] = (255.0 * sa + data[o + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                    cosmic_text::SwashContent::Color => {
+                        for iy in 0..ih {
+                            let py = gy + iy;
+                            if py < clip_y0 || py >= clip_y1 || py < 0 || py >= ph {
+                                continue;
+                            }
+                            for ix in 0..iw {
+                                let px = gx + ix;
+                                if px < clip_x0 || px >= clip_x1 || px < 0 || px >= pw {
+                                    continue;
+                                }
+                                let sidx = ((iy * iw + ix) * 4) as usize;
+                                let sa = (img.data[sidx + 3] as f32 / 255.0) * ca;
+                                if sa <= 0.001 {
+                                    continue;
+                                }
+                                let idx = (py * pw + px) as usize;
+                                let o = idx * 4;
+                                let inv = 1.0 - sa;
+                                data[o] = (img.data[sidx] as f32 * sa + data[o] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 1] = (img.data[sidx + 1] as f32 * sa + data[o + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 2] = (img.data[sidx + 2] as f32 * sa + data[o + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 3] = (255.0 * sa + data[o + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                    cosmic_text::SwashContent::SubpixelMask => {}
+                }
+            }
         }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
-        self.gfx.shared.measure(s, size, weight, None).0
+        self.shared.measure(s, size, weight, None).0
     }
-    /// How high the text gets when it is broken into lines of this width.
     pub fn height(&self, s: &str, size: f32, weight: u16, w: f32) -> f32 {
-        self.gfx.shared.measure(s, size, weight, Some(w)).1
+        self.shared.measure(s, size, weight, Some(w)).1
     }
-    /// A glyph from the system icon font, centred in `a`.
     pub fn icon(&self, glyph: char, a: Rect, size: f32, col: Color) {
-        if !self.sees(a) {
+        if col.a <= 0.0 || !self.sees(a) {
             return;
         }
-        let Some(b) = self.brush(col) else { return };
-        unsafe {
-            let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
-            let mut buf = [0u16; 2];
-            let grow = a.inset(-size, -size);
-            self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let shifted = rect(a.x + self.origin.0, a.y + self.origin.1, a.w, a.h);
+        if !icons::draw_glyph(*self.pm.borrow_mut(), glyph, shifted, size * 1.08, col, self.scale) {
+            self.stroke(a.center(size * 0.65, size * 0.65), size * 0.325, 1.4, col.alpha(col.a * 0.6));
         }
     }
-    fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
-        let gen = self.gfx.generation();
-        if let Some((g, x)) = b.gpu.borrow().as_ref() {
-            if *g == gen {
-                return Some(x.clone());
-            }
-        }
-        let made = unsafe {
-            self.dc.CreateBitmap(
-                D2D_SIZE_U { width: b.w, height: b.h },
-                Some(b.bgra.as_ptr() as _),
-                b.w * 4,
-                &D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                },
-            )
-        }
-        .ok()?;
-        *b.gpu.borrow_mut() = Some((gen, made.clone()));
-        Some(made)
-    }
-    /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
-        if !self.sees(a) {
+        if opacity <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || b.w == 0 || b.h == 0 || !self.sees(a) {
             return;
         }
-        let Some(img) = self.upload(b) else { return };
-        let k = (a.w / b.w as f32).max(a.h / b.h as f32);
-        let (w, h) = (b.w as f32 * k, b.h as f32 * k);
-        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 };
-        unsafe {
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
-            let bp = D2D1_BRUSH_PROPERTIES { opacity, transform: m };
-            if let Ok(br) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&bp)) {
-                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: radius, radiusY: radius }, &br);
+        let Some(src) = b.pixmap() else { return };
+        let sx = a.w / b.w as f32;
+        let sy = a.h / b.h as f32;
+        let cover = sx.max(sy);
+        let draw_w = b.w as f32 * cover;
+        let draw_h = b.h as f32 * cover;
+        let ox = a.x + (a.w - draw_w) * 0.5;
+        let oy = a.y + (a.h - draw_h) * 0.5;
+        let tf = self.tf().pre_translate(ox, oy).pre_scale(cover, cover);
+        let paint = PixmapPaint { opacity: opacity.clamp(0.0, 1.0), quality: FilterQuality::Bilinear, ..Default::default() };
+        let mut pm = self.pm.borrow_mut();
+        if radius > 0.1 {
+            if let Some(mut mask) = Mask::new(pm.width(), pm.height()) {
+                if let Some(path) = icons::rounded_rect(a.x, a.y, a.w, a.h, radius) {
+                    mask.fill_path(&path, FillRule::Winding, true, self.tf());
+                }
+                if let Some(cm) = self.clip_mask.as_ref() {
+                    for (m, c) in mask.data_mut().iter_mut().zip(cm.data().iter()) {
+                        *m = ((*m as u16 * *c as u16) / 255) as u8;
+                    }
+                }
+                pm.draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, Some(&mask));
+                return;
             }
         }
+        pm.draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, self.clip_mask.as_ref());
     }
-    /// The whole image inside `a`, keeping its shape.
     pub fn image_fit(&self, b: &Bitmap, a: Rect, opacity: f32) {
-        if !self.sees(a) {
+        if opacity <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || b.w == 0 || b.h == 0 || !self.sees(a) {
             return;
         }
-        let Some(img) = self.upload(b) else { return };
+        let Some(src) = b.pixmap() else { return };
         let k = (a.w / b.w as f32).min(a.h / b.h as f32);
-        let to = r(a.center(b.w as f32 * k, b.h as f32 * k));
-        unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
+        let dw = b.w as f32 * k;
+        let dh = b.h as f32 * k;
+        let ox = a.x + (a.w - dw) * 0.5;
+        let oy = a.y + (a.h - dh) * 0.5;
+        let tf = self.tf().pre_translate(ox, oy).pre_scale(k, k);
+        let paint = PixmapPaint { opacity: opacity.clamp(0.0, 1.0), quality: FilterQuality::Bilinear, ..Default::default() };
+        self.pm.borrow_mut().draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, self.clip_mask.as_ref());
     }
-    /// Draw inside `r` as if it were a painter of its own.
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
-        let base = Matrix3x2 { M31: self.base.M31 + r.x * self.scale, M32: self.base.M32 + r.y * self.scale, ..self.base };
-        let mut p = Painter::new(self.dc, self.gfx, base, self.scale, (r.w, r.h));
-        // Things may stick out of `r`, so only the outer limits count.
-        p.seen = self.seen.offset(-r.x, -r.y);
-        draw(&mut p);
-        drop(p);
-        unsafe { self.dc.SetTransform(&self.base) }
+        let old_origin = self.origin;
+        let old_size = self.size;
+        let old_seen = self.seen;
+        self.origin = (old_origin.0 + r.x, old_origin.1 + r.y);
+        self.size = (r.w, r.h);
+        self.seen = rect(old_seen.x - r.x, old_seen.y - r.y, old_seen.w, old_seen.h);
+        draw(self);
+        self.origin = old_origin;
+        self.size = old_size;
+        self.seen = old_seen;
     }
     pub fn clip(&mut self, a: Rect) {
-        unsafe { self.dc.PushAxisAlignedClip(&r(a), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
-        self.clips.push(self.seen);
-        let s = self.seen;
-        let (x, y) = (s.x.max(a.x), s.y.max(a.y));
-        self.seen = rect(x, y, (s.right().min(a.right()) - x).max(0.0), (s.bottom().min(a.bottom()) - y).max(0.0));
+        self.clips.push(a.offset(self.origin.0, self.origin.1));
+        self.rebuild_mask();
     }
     pub fn unclip(&mut self) {
-        if let Some(s) = self.clips.pop() {
-            self.seen = s;
-            unsafe { self.dc.PopAxisAlignedClip() }
-        }
-    }
-    /// Black pixels of a rounded, blurred box: the shadow texture.
-    pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
-        if let Some(img) = self.upload(&b) {
-            unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
-        }
+        self.clips.pop();
+        self.rebuild_mask();
     }
 }
 
-impl Drop for Painter<'_> {
-    fn drop(&mut self) {
-        while !self.clips.is_empty() {
-            self.unclip();
+fn ellipsize(fonts: &mut FontSystem, s: &str, attrs: Attrs, px_size: f32, line_h: f32, max_w: f32) -> String {
+    let measure_w = |fonts: &mut FontSystem, text: &str| -> f32 {
+        let mut buf = Buffer::new(fonts, Metrics::new(px_size, line_h));
+        buf.set_wrap(fonts, Wrap::None);
+        buf.set_size(fonts, Some(1e5), Some(1e5));
+        buf.set_text(fonts, text, attrs, Shaping::Advanced);
+        buf.shape_until_scroll(fonts, false);
+        buf.layout_runs().next().map_or(0.0, |r| r.line_w)
+    };
+    if measure_w(fonts, s) <= max_w + 1.0 {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if measure_w(fonts, &cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
 }

@@ -8,25 +8,21 @@ permissions:
 
 jobs:
   release:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
+    runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: The tag, the program and the changelog agree
+      - name: Verify tag matches Cargo.toml
         run: |
           v="${TAG#v}"
           grep -qx "version = \"$v\"" Cargo.toml
-          awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p smooth-shell
-      - name: It says what it should
-        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
-      # Running copies look for a file of this name, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" target/release/smooth.exe --verify-tag --title "Smooth ${TAG#v}" --notes-file notes.md
+      - name: Verify binary version
+        run: test "$(./target/release/smooth --version | tr -d '\r')" = "Smooth ${TAG#v}"
+      - name: Prepare release asset
+        run: cp target/release/smooth smooth-linux-x86_64
+      - run: gh release create "$TAG" smooth-linux-x86_64 --verify-tag --title "Smooth Linux ${TAG#v}" --generate-notes

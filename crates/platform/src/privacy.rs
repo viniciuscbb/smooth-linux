@@ -1,71 +1,73 @@
-//! Which programs are using the microphone or the camera right now.
+//! Microphone and webcam privacy indicator detection on Linux (PipeWire + `/dev/video*`).
 use crate::Post;
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::*;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InUse {
-    /// Program paths or app ids.
     pub microphone: Vec<String>,
     pub camera: Vec<String>,
 }
-const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
 
-fn children(path: &str) -> Vec<String> {
-    unsafe {
-        let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ, &mut k).is_err() {
-            return vec![];
-        }
-        let mut out = vec![];
-        for i in 0.. {
-            let (mut b, mut n) = ([0u16; 256], 256u32);
-            if RegEnumKeyExW(k, i, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_err() {
-                break;
-            }
-            out.push(String::from_utf16_lossy(&b[..n as usize]));
-        }
-        let _ = RegCloseKey(k);
-        out
+fn active_mic() -> Vec<String> {
+    let Ok(out) = Command::new("pw-dump").stderr(Stdio::null()).output() else { return vec![] };
+    if !out.status.success() {
+        return vec![];
     }
-}
-fn using(what: &str) -> Vec<String> {
-    let base = format!("{STORE}\\{what}");
-    let active = |p: &str| {
-        let q = |n: &str| crate::util::reg_bytes(HKEY_CURRENT_USER, p, n).filter(|b| b.len() == 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
-        q("LastUsedTimeStart").is_some_and(|v| v > 0) && q("LastUsedTimeStop") == Some(0)
-    };
-    let mut out: Vec<String> = children(&base).into_iter().filter(|c| c != "NonPackaged" && active(&format!("{base}\\{c}"))).collect();
-    let desktop = format!("{base}\\NonPackaged");
-    out.extend(children(&desktop).into_iter().filter(|c| active(&format!("{desktop}\\{c}"))).map(|c| c.replace('#', "\\")));
-    // Windows' own parts are not worth an alert.
-    out.retain(|p| !p.to_lowercase().contains("\\windows\\system32\\"));
-    out
+    let Ok(vals) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else { return vec![] };
+    let mut apps = vec![];
+    for v in vals {
+        let props = &v["info"]["props"];
+        let media_class = props["media.class"].as_str().unwrap_or("");
+        let state = v["info"]["state"].as_str().unwrap_or("");
+        if media_class == "Stream/Input/Audio" && state == "running" {
+            let name = props["application.name"]
+                .as_str()
+                .or_else(|| props["node.name"].as_str())
+                .unwrap_or("Audio Input")
+                .to_string();
+            if !apps.contains(&name) {
+                apps.push(name);
+            }
+        }
+    }
+    apps
 }
 
-/// Reports now and on every change; sleeps in between.
-pub fn watch(post: Post<InUse>) {
-    crate::util::thread("privacy", move || unsafe {
-        let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(STORE), None, KEY_NOTIFY | KEY_READ, &mut k).is_err() {
-            return;
+fn active_camera() -> Vec<String> {
+    let mut apps = vec![];
+    let Ok(procs) = std::fs::read_dir("/proc") else { return apps };
+    let my_pid = std::process::id();
+    for e in procs.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if pid == my_pid {
+            continue;
         }
-        let Ok(e) = CreateEventW(None, false, false, None) else { return };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+        let using = fds.flatten().any(|fd| {
+            std::fs::read_link(fd.path()).is_ok_and(|t| t.to_string_lossy().starts_with("/dev/video"))
+        });
+        if using {
+            if let Some(exe) = crate::util::process_path(pid) {
+                if !apps.contains(&exe) {
+                    apps.push(exe);
+                }
+            }
+        }
+    }
+    apps
+}
+
+pub fn watch(post: Post<InUse>) {
+    crate::util::thread("privacy", move || {
         let mut last = InUse::default();
         loop {
-            if RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_err() {
-                return;
-            }
-            let now = InUse { microphone: using("microphone"), camera: using("webcam") };
+            let now = InUse { microphone: active_mic(), camera: active_camera() };
             if now != last {
                 last = now.clone();
                 post(now);
             }
-            if WaitForSingleObject(e, INFINITE) != WAIT_OBJECT_0 {
-                return;
-            }
+            std::thread::sleep(Duration::from_secs(3));
         }
     });
 }

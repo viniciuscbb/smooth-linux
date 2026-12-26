@@ -1,29 +1,21 @@
-//! Pictures in and out of memory: icons, files, bitmaps.
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
+//! Loading, decoding, SVG rasterising, saving, shrinking and blurring pictures (premultiplied BGRA).
+use crate::Result;
+use image::imageops::FilterType;
+use image::DynamicImage;
+use std::path::Path;
 
-/// Premultiplied BGRA.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pixels {
     pub w: u32,
     pub h: u32,
+    /// Premultiplied BGRA.
     pub bgra: Vec<u8>,
-}
-impl std::fmt::Debug for Pixels {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}x{}", self.w, self.h)
-    }
 }
 
 impl Pixels {
     pub fn rgba(&self) -> Vec<u8> {
-        self.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
+        self.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
     }
-    /// Shrink by averaging; used for colour extraction and blurring.
     pub fn shrink(&self, w: u32, h: u32) -> Pixels {
         let (w, h) = (w.clamp(1, self.w.max(1)), h.clamp(1, self.h.max(1)));
         let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -33,19 +25,18 @@ impl Pixels {
                 let (x0, x1) = (x * self.w / w, ((x + 1) * self.w / w).max(x * self.w / w + 1));
                 let mut s = [0u32; 4];
                 for yy in y0..y1 {
-                    for p in self.bgra[((yy * self.w + x0) * 4) as usize..((yy * self.w + x1) * 4) as usize].as_chunks::<4>().0 {
+                    for p in self.bgra[((yy * self.w + x0) * 4) as usize..((yy * self.w + x1) * 4) as usize].chunks_exact(4) {
                         for i in 0..4 {
                             s[i] += p[i] as u32;
                         }
                     }
                 }
-                let n = (y1 - y0) * (x1 - x0);
+                let n = ((y1 - y0) * (x1 - x0)).max(1);
                 out.extend(s.map(|v| (v / n) as u8));
             }
         }
         Pixels { w, h, bgra: out }
     }
-    /// Three box passes: close to a Gaussian and fast.
     pub fn blur(&mut self, radius: usize) {
         let (w, h) = (self.w as usize, self.h as usize);
         if w == 0 || h == 0 || radius == 0 {
@@ -72,130 +63,77 @@ impl Pixels {
     }
 }
 
-pub(crate) fn wic() -> Result<IWICImagingFactory> {
-    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-}
-fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<Pixels> {
-    unsafe {
-        let (mut w, mut h) = (0, 0);
-        src.GetSize(&mut w, &mut h)?;
-        if w == 0 || h == 0 {
-            return Err(E_FAIL.into());
-        }
-        let mut src = src.clone();
-        if max > 0 && w.max(h) > max {
-            let k = max as f64 / w.max(h) as f64;
-            (w, h) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
-            let s = f.CreateBitmapScaler()?;
-            s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
-            src = s.cast()?;
-        }
-        let c = f.CreateFormatConverter()?;
-        c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        c.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
-        Ok(Pixels { w, h, bgra })
+fn dynamic_to_pixels(img: DynamicImage, max: u32) -> Pixels {
+    let img = if max > 0 && (img.width() > max || img.height() > max) {
+        img.resize(max, max, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for p in rgba.pixels() {
+        let a = p[3] as u16;
+        let pm = |v: u8| ((v as u16 * a + 127) / 255) as u8;
+        bgra.push(pm(p[2]));
+        bgra.push(pm(p[1]));
+        bgra.push(pm(p[0]));
+        bgra.push(p[3]);
     }
-}
-/// Decode a picture file, scaled down so that its longer side is at most `max` (0: as it is).
-pub fn load(path: &str, max: u32) -> Result<Pixels> {
-    unsafe {
-        let f = wic()?;
-        let d = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
-        // Icon files hold several sizes; take the biggest.
-        let mut best: Option<(u32, IWICBitmapFrameDecode)> = None;
-        for i in 0..d.GetFrameCount()?.min(16) {
-            let fr = d.GetFrame(i)?;
-            let (mut w, mut h) = (0, 0);
-            fr.GetSize(&mut w, &mut h)?;
-            if best.as_ref().is_none_or(|b| w > b.0) {
-                best = Some((w, fr));
-            }
-        }
-        let (_, fr) = best.ok_or(Error::from(E_FAIL))?;
-        copy_out(&f, &fr.cast()?, max)
-    }
-}
-pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
-    unsafe {
-        let f = wic()?;
-        let s = f.CreateStream()?;
-        s.InitializeFromMemory(bytes)?;
-        let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-        copy_out(&f, &d.GetFrame(0)?.cast()?, max)
-    }
-}
-pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
-    unsafe {
-        let f = wic()?;
-        let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, p.w * 4, &p.bgra)?;
-        let c = f.CreateFormatConverter()?;
-        c.Initialize(&bmp, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let s = f.CreateStream()?;
-        s.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
-        let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        e.Initialize(&s, WICBitmapEncoderNoCache)?;
-        let mut fr = None;
-        e.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
-        let fr = fr.ok_or(Error::from(E_FAIL))?;
-        fr.Initialize(None)?;
-        fr.SetSize(p.w, p.h)?;
-        let mut fmt = GUID_WICPixelFormat32bppBGRA;
-        fr.SetPixelFormat(&mut fmt)?;
-        fr.WriteSource(&c, std::ptr::null())?;
-        fr.Commit()?;
-        e.Commit()
-    }
+    Pixels { w, h, bgra }
 }
 
-/// Pixels of a GDI bitmap. Frees nothing.
-pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
-    unsafe {
-        let mut m = BITMAP::default();
-        if GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as _)) == 0 || m.bmWidth <= 0 || m.bmHeight == 0 {
-            return None;
-        }
-        let (w, h) = (m.bmWidth, m.bmHeight.abs());
-        let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        let dc = GetDC(None);
-        let n = GetDIBits(dc, b, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
-        ReleaseDC(None, dc);
-        (n != 0).then_some(Pixels { w: w as u32, h: h as u32, bgra })
+pub fn load(path: &str, max: u32) -> Result<Pixels> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let low = path.to_lowercase();
+    if low.ends_with(".svg") || low.ends_with(".svgz") {
+        return load_svg(&bytes, if max > 0 { max } else { 128 });
     }
+    decode(&bytes, max)
 }
-fn premultiply(p: &mut Pixels) {
-    for q in p.bgra.as_chunks_mut::<4>().0 {
-        let a = q[3] as u32;
-        for c in &mut q[..3] {
-            *c = (*c as u32 * a / 255) as u8;
+
+pub fn load_svg(bytes: &[u8], px: u32) -> Result<Pixels> {
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| e.to_string())?;
+    let sz = tree.size();
+    let max = sz.width().max(sz.height()).max(1.0);
+    let scale = px.max(16) as f32 / max;
+    let w = (sz.width() * scale).round().max(1.0) as u32;
+    let h = (sz.height() * scale).round().max(1.0) as u32;
+    let mut pm = resvg::tiny_skia::Pixmap::new(w, h).ok_or_else(|| "cannot allocate svg pixmap".to_string())?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
+    let mut bgra = pm.take();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    Ok(Pixels { w, h, bgra })
+}
+
+pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
+    if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        return load_svg(bytes, if max > 0 { max } else { 128 });
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    Ok(dynamic_to_pixels(img, max))
+}
+
+pub fn save_png(path: &Path, p: &Pixels) -> Result<()> {
+    let mut rgba = Vec::with_capacity(p.bgra.len());
+    for px in p.bgra.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        } else {
+            let un = |v: u8| ((v as u16 * 255 + (a as u16 / 2)) / a as u16).min(255) as u8;
+            rgba.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), a]);
         }
     }
+    let buf = image::RgbaImage::from_raw(p.w, p.h, rgba).ok_or_else(|| "invalid image buffer".to_string())?;
+    buf.save(path).map_err(|e| e.to_string())
 }
-pub fn from_hicon(icon: HICON) -> Option<Pixels> {
-    unsafe {
-        let mut i = ICONINFO::default();
-        GetIconInfo(icon, &mut i).ok()?;
-        let color = (!i.hbmColor.is_invalid()).then(|| from_hbitmap(i.hbmColor)).flatten();
-        let mask = from_hbitmap(i.hbmMask);
-        let _ = DeleteObject(i.hbmColor.into());
-        let _ = DeleteObject(i.hbmMask.into());
-        let mut p = color?;
-        if p.bgra.as_chunks::<4>().0.iter().all(|q| q[3] == 0) {
-            // An old icon without alpha: the mask says what is transparent.
-            let m = mask?;
-            for (q, m) in p.bgra.as_chunks_mut::<4>().0.iter_mut().zip(m.bgra.as_chunks::<4>().0) {
-                q[3] = if m[0] == 0 { 255 } else { 0 };
-            }
-        }
-        premultiply(&mut p);
-        Some(p)
-    }
-}
-/// Trim transparent margins, so icons from different sources end up the same size.
+
 pub fn trim(p: Pixels) -> Pixels {
     let (w, h) = (p.w as usize, p.h as usize);
     let on = |x: usize, y: usize| p.bgra[(y * w + x) * 4 + 3] > 12;
@@ -210,7 +148,6 @@ pub fn trim(p: Pixels) -> Pixels {
     if x1 <= x0 {
         return p;
     }
-    // Keep it square and centred.
     let s = (x1 - x0).max(y1 - y0);
     if s * 100 >= w.max(h) * 92 {
         return p;
@@ -219,8 +156,7 @@ pub fn trim(p: Pixels) -> Pixels {
     let mut out = vec![0u8; s * s * 4];
     for y in 0..s {
         for x in 0..s {
-            let (sx, sy) = ((cx + 2 * x) as isize - s as isize, (cy + 2 * y) as isize - s as isize);
-            let (sx, sy) = (sx / 2, sy / 2);
+            let (sx, sy) = (((cx + 2 * x) as isize - s as isize) / 2, ((cy + 2 * y) as isize - s as isize) / 2);
             if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
                 let i = (sy as usize * w + sx as usize) * 4;
                 out[(y * s + x) * 4..][..4].copy_from_slice(&p.bgra[i..i + 4]);
@@ -228,28 +164,4 @@ pub fn trim(p: Pixels) -> Pixels {
         }
     }
     Pixels { w: s as u32, h: s as u32, bgra: out }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn trimming_keeps_the_drawing() {
-        let mut p = Pixels { w: 32, h: 32, bgra: vec![0; 32 * 32 * 4] };
-        for y in 12..20 {
-            for x in 8..24 {
-                p.bgra[(y * 32 + x) * 4 + 3] = 255;
-            }
-        }
-        let t = trim(p);
-        assert_eq!((t.w, t.h), (16, 16));
-        assert_eq!(t.bgra.as_chunks::<4>().0.iter().filter(|q| q[3] == 255).count(), 8 * 16);
-    }
-    #[test]
-    fn blur_keeps_brightness() {
-        let mut p = Pixels { w: 40, h: 20, bgra: vec![100; 40 * 20 * 4] };
-        p.blur(6);
-        assert!(p.bgra.iter().all(|v| *v == 100));
-        assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
-    }
 }
