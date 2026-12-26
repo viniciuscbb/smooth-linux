@@ -8,6 +8,7 @@ use smooth_shapes::{rect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint,
     PathBuilder, Pixmap, PixmapPaint, Point, SpreadMode, Stroke, Transform,
@@ -152,8 +153,11 @@ impl Shared {
     }
 }
 
+static NEXT_BITMAP_ID: AtomicU64 = AtomicU64::new(1);
+
 /// An image in main memory, premultiplied BGRA (matching upstream contract).
 pub struct Bitmap {
+    pub id: u64,
     pub w: u32,
     pub h: u32,
     /// Premultiplied BGRA.
@@ -164,7 +168,8 @@ pub struct Bitmap {
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         assert_eq!(bgra.len(), (w * h * 4) as usize);
-        Rc::new(Bitmap { w, h, bgra, rgba: RefCell::new(None) })
+        let id = NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed);
+        Rc::new(Bitmap { id, w, h, bgra, rgba: RefCell::new(None) })
     }
     pub(crate) fn pixmap(&self) -> Option<Rc<Pixmap>> {
         let mut slot = self.rgba.borrow_mut();

@@ -1,14 +1,14 @@
 //! The program: one thread that waits, hears what happened, changes the state and repaints
 //! what the change touched. Between events it sleeps.
 use crate::icons::FACE;
-use crate::jobs::{self, Link, Loader, Msg, StatsAsk};
+use crate::jobs::{self, BackdropCmd, Link, Loader, Msg, StatsAsk};
 use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
 use crate::update::Answer;
 use crate::views::topic;
 use crate::win::{self, Call, Ev};
-use smooth_compose::{Bitmap, Gfx};
+use smooth_compose::{Backdrop, Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
@@ -75,6 +75,7 @@ pub enum Tick {
     Clean,
     Save,
     Restyle,
+    Backdrop,
     Display,
     Trim,
     /// The second click of a double click on a tray icon did not come.
@@ -128,6 +129,7 @@ pub struct Services {
     pub power: Sender<power::Pick>,
     pub stats: Sender<StatsAsk>,
     pub clips: Sender<()>,
+    pub backdrop: Sender<BackdropCmd>,
     pub loader: Loader,
 }
 impl Services {
@@ -270,6 +272,7 @@ impl App {
             power: power::schemes(link.post(Msg::Schemes)),
             stats: jobs::stats(&link),
             clips: jobs::clips(&link),
+            backdrop: jobs::backdrop(&link),
             loader: Loader::new(&link),
         };
         let mut a = App {
@@ -343,6 +346,7 @@ impl App {
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
+        os::wallpaper::watch(a.link.post(|()| Msg::DesktopChanged));
         a.refresh_apps();
         a.wallpaper();
         a.power();
@@ -534,6 +538,12 @@ impl App {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
         }
+        let live = self.live_glass() && self.visible && !self.game && self.screens.iter().any(|s| s.side != Side::Gone);
+        if live && !self.waiting(Tick::Backdrop) {
+            self.after(Tick::Backdrop, 220);
+        } else if !live {
+            self.cancel(Tick::Backdrop);
+        }
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
@@ -709,6 +719,7 @@ impl App {
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
+            Tick::Backdrop => self.capture_backdrop(false),
             Tick::Display => self.rebuild(),
             Tick::Trim => {
                 if self.shown.panel.is_none() {
@@ -992,7 +1003,12 @@ impl App {
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
-            Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
+            Msg::Windows(wins::Change::List) => {
+                self.after(Tick::Windows, 40);
+                if self.live_glass() {
+                    self.after(Tick::Backdrop, 60);
+                }
+            }
             Msg::Windows(wins::Change::Foreground) => {
                 self.activated();
                 self.tray_foreground(false);
@@ -1004,9 +1020,17 @@ impl App {
                         s.raise();
                     }
                 }
+                if self.live_glass() {
+                    self.after(Tick::Backdrop, 60);
+                }
                 self.after(Tick::Look, 60);
             }
-            Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+            Msg::Windows(wins::Change::Moved) => {
+                if self.live_glass() {
+                    self.after(Tick::Backdrop, 60);
+                }
+                self.after(Tick::Look, 60);
+            }
             Msg::Windows(wins::Change::Bubble(h)) => {
                 self.bubble.0 = h;
                 if self.bubble.1.window(Instant::now()) {
@@ -1165,9 +1189,10 @@ impl App {
                     self.agents(now);
                 }
             }
-            Msg::Wallpaper(small, accent, blurred) => {
+            Msg::Wallpaper(small, accent, blurred, raw) => {
                 st.wallpaper = Some(Bitmap::new(small.w, small.h, small.bgra));
                 self.walls = blurred.into_iter().map(|(id, p)| (id, Bitmap::new(p.w, p.h, p.bgra))).collect();
+                let _ = self.to.backdrop.send(BackdropCmd::Base(raw));
                 let accent = accent.unwrap_or(smooth_core::color::rgb(0x7aa2f7));
                 let glass = !self.walls.is_empty();
                 if accent != st.accent || glass {
@@ -1176,6 +1201,20 @@ impl App {
                     self.restyle();
                 }
                 self.dirty |= topic::WALL;
+            }
+            Msg::LiveBackdrop(monitor_id, p) => {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor_id) {
+                    s.set_live_backdrop(Bitmap::new(p.w, p.h, p.bgra));
+                }
+            }
+            Msg::DesktopChanged => {
+                let look = util::system_look();
+                if look != self.st.look {
+                    self.st.look = look;
+                    self.look();
+                    self.restyle();
+                }
+                self.wallpaper();
             }
             Msg::Wallpapers(v) => {
                 st.wallpapers = v;
@@ -1221,20 +1260,50 @@ impl App {
     fn solid(&self) -> bool {
         !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
     }
-    fn wallpaper_glass(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
+    fn live_glass(&self) -> bool {
+        !self.solid() && self.st.cfg.look.glass == Glass::Live && util::win11()
+    }
+    fn backdrop_mode(&self) -> Backdrop {
+        if self.solid() {
+            Backdrop::Solid
+        } else if self.live_glass() {
+            Backdrop::Live
+        } else {
+            Backdrop::Wallpaper
+        }
+    }
+    fn capture_backdrop(&mut self, force: bool) {
+        if !self.live_glass() || !self.visible || self.game {
+            return;
+        }
+        let screens: Vec<_> = self
+            .screens
+            .iter()
+            .filter_map(|s| {
+                let regs = s.glass_regions();
+                (!regs.is_empty()).then(|| (s.m.clone(), regs))
+            })
+            .collect();
+        if !screens.is_empty() {
+            let _ = self.to.backdrop.send(BackdropCmd::Capture { screens, dark: self.st.pal.dark, force });
+        }
+        self.after(Tick::Backdrop, 220);
     }
     pub fn restyle(&mut self) {
-        let solid = self.solid();
-        let use_wall = self.wallpaper_glass();
+        let mode = self.backdrop_mode();
         for s in &mut self.screens {
-            let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
-            let _ = s.restyle(&self.st, self.motion, solid, wall);
+            let wall = self.walls.get(&s.m.id).filter(|_| mode != Backdrop::Solid);
+            let _ = s.restyle(&self.st, self.motion, mode, wall);
+        }
+        if mode == Backdrop::Live {
+            self.capture_backdrop(true);
+        } else {
+            self.cancel(Tick::Backdrop);
         }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
-        let v = if self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
+        let v = if !self.solid() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
         let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
         jobs::wallpaper(&self.link, main, v);
     }
@@ -1558,6 +1627,9 @@ impl App {
                 let from = self.along(&self.screens[n]);
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
+                if side != Side::Gone && self.live_glass() {
+                    self.after(Tick::Backdrop, 20);
+                }
             }
             if pointed {
                 self.after(Tick::Look, 400);
@@ -1692,6 +1764,9 @@ impl App {
             self.prepare(&what);
         }
         self.dirty |= topic::VIEW;
+        if self.live_glass() {
+            self.after(Tick::Backdrop, 20);
+        }
         // A game can keep recentering the pointer until it loses foreground focus.
         let switcher = what == What::Switcher;
         if !self.run.hands_off && (!switcher || self.game || wins::fullscreen(wins::foreground()).is_some() || win::cursor_confined()) {
@@ -1716,6 +1791,9 @@ impl App {
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
+        if self.live_glass() {
+            self.after(Tick::Backdrop, 20);
+        }
     }
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
@@ -1826,6 +1904,9 @@ impl App {
         self.focus = None;
         self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
+        if self.live_glass() {
+            self.after(Tick::Backdrop, 20);
+        }
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 if wins::foreground() != h {

@@ -192,7 +192,7 @@ pub(crate) fn gsettings_set(schema: &str, key: &str, value: &str) -> bool {
 }
 
 pub fn win11() -> bool {
-    false
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

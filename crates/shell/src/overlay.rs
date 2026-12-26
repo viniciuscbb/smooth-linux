@@ -134,7 +134,9 @@ pub struct Overlay {
     pub input: isize,
     gfx: Rc<Gfx>,
     root: Visual,
+    backdrop_mode: Backdrop,
     bg_wall: Option<Rc<Bitmap>>,
+    bg_live: Option<Rc<Bitmap>>,
     /// The islands, and what opens above them.
     bars: Visual,
     panels: Visual,
@@ -202,7 +204,9 @@ impl Overlay {
             input,
             gfx: gfx.clone(),
             root,
+            backdrop_mode: Backdrop::Solid,
             bg_wall: None,
+            bg_live: None,
             bars,
             panels,
             touch,
@@ -251,15 +255,22 @@ impl Overlay {
         (x as f32 / self.scale, y as f32 / self.scale)
     }
 
-    /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
-    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
-        let backdrop = if solid {
-            self.bg_wall = None;
-            Backdrop::Solid
-        } else {
-            self.bg_wall = wall.cloned().or_else(|| st.wallpaper.clone());
-            if self.bg_wall.is_some() { Backdrop::Wallpaper } else { Backdrop::Live }
-        };
+    /// Switch glass backdrop between live behind-window blur, static blurred wallpaper, or solid colour.
+    pub fn restyle(&mut self, st: &State, motion: Motion, backdrop: Backdrop, wall: Option<&Rc<Bitmap>>) -> Result<()> {
+        self.backdrop_mode = backdrop;
+        match backdrop {
+            Backdrop::Solid => {
+                self.bg_wall = None;
+                self.bg_live = None;
+            }
+            Backdrop::Wallpaper => {
+                self.bg_wall = wall.cloned().or_else(|| st.wallpaper.clone());
+                self.bg_live = None;
+            }
+            Backdrop::Live => {
+                self.bg_wall = wall.cloned().or_else(|| st.wallpaper.clone());
+            }
+        }
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
@@ -268,6 +279,40 @@ impl Overlay {
         self.target = None;
         self.needs_present = true;
         Ok(())
+    }
+    /// Update the live blurred behind-window backdrop for this monitor.
+    pub fn set_live_backdrop(&mut self, bmp: Rc<Bitmap>) {
+        if self.backdrop_mode == Backdrop::Live {
+            self.bg_live = Some(bmp);
+            self.needs_present = true;
+        }
+    }
+    /// Screen-local pixel rectangles of all currently visible glass surfaces on this monitor.
+    pub fn glass_regions(&self) -> Vec<(i32, i32, u32, u32)> {
+        if self.side == Side::Gone {
+            return vec![];
+        }
+        let k = self.scale;
+        let mut out = Vec::with_capacity(self.bar.len() + 4);
+        let push_rect = |out: &mut Vec<(i32, i32, u32, u32)>, r: Rect| {
+            let p = px(r, k);
+            let x0 = (p.x.floor() as i32).clamp(0, self.m.w);
+            let y0 = (p.y.floor() as i32).clamp(0, self.m.h);
+            let x1 = (p.right().ceil() as i32).clamp(0, self.m.w);
+            let y1 = (p.bottom().ceil() as i32).clamp(0, self.m.h);
+            if x1 > x0 && y1 > y0 {
+                out.push((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32));
+            }
+        };
+        for (i, s) in &self.bar {
+            if self.side.shows(*i) {
+                push_rect(&mut out, s.rect);
+            }
+        }
+        for s in [&self.pop, &self.sheet, &self.menu, &self.tip].into_iter().flatten() {
+            push_rect(&mut out, s.rect);
+        }
+        out
     }
 
     /// Keep maximised windows off the bar.
@@ -975,6 +1020,11 @@ impl Overlay {
                 live_thumbs.push((r, rad, bmp));
             }
         }
+        let bg = match self.backdrop_mode {
+            Backdrop::Solid => None,
+            Backdrop::Wallpaper => self.bg_wall.as_deref(),
+            Backdrop::Live => self.bg_live.as_deref().or(self.bg_wall.as_deref()),
+        };
         let dirty = union_region(cur, self.prev_bounds);
         if let Some((dx, dy, dw, dh)) = dirty {
             let bgra = scene::composite_region_bgra(
@@ -982,7 +1032,7 @@ impl Overlay {
                 sw,
                 sh,
                 (dx, dy, dw, dh),
-                self.bg_wall.as_deref(),
+                bg,
                 &live_thumbs,
                 now,
             );

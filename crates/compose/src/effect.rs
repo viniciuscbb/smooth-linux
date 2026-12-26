@@ -133,6 +133,26 @@ pub fn saturate_rgba(buf: &mut [u8], amount: f32) {
     }
 }
 
+/// Adjust saturation of premultiplied BGRA8 buffer in place. `amount = 1.0` leaves unchanged.
+pub fn saturate_bgra(buf: &mut [u8], amount: f32) {
+    if (amount - 1.0).abs() < 0.01 {
+        return;
+    }
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as f32;
+        if a <= 0.0 {
+            continue;
+        }
+        let b = px[0] as f32;
+        let g = px[1] as f32;
+        let r = px[2] as f32;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        px[0] = (luma + (b - luma) * amount).round().clamp(0.0, a) as u8;
+        px[1] = (luma + (g - luma) * amount).round().clamp(0.0, a) as u8;
+        px[2] = (luma + (r - luma) * amount).round().clamp(0.0, a) as u8;
+    }
+}
+
 fn boxes_for_gauss(sigma: f32, n: usize) -> Vec<usize> {
     let w_ideal = ((12.0 * sigma * sigma / n as f32) + 1.0).sqrt();
     let mut wl = w_ideal.floor() as i32;

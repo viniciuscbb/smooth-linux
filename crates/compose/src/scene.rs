@@ -124,7 +124,7 @@ struct GlassCacheKey {
     screen_x: i32,
     screen_y: i32,
     solid: bool,
-    wall_ptr: usize,
+    wall_id: u64,
     tint_top: [u8; 4],
     tint_bot: [u8; 4],
     rim: [u8; 4],
@@ -471,6 +471,7 @@ struct RenderCtx {
     screen_h: f32,
     ox: f32,
     oy: f32,
+    wall_id: u64,
 }
 
 /// Multiply premultiplied RGBA pixels of `pm` in place by `mask` alpha (same dimensions).
@@ -683,6 +684,7 @@ pub fn composite_into(root: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixma
         screen_h: target.height() as f32,
         ox: 0.0,
         oy: 0.0,
+        wall_id: bg_wall.map_or(0, |p| p.data().as_ptr() as u64),
     };
     render_node(root, target, bg_wall, now, Transform::identity(), 1.0, ctx, false);
 }
@@ -721,6 +723,7 @@ pub fn composite_region_bgra(
         screen_h: screen_h.max(1) as f32,
         ox: rx as f32,
         oy: ry as f32,
+        wall_id: bg_wall.map_or(0, |b| b.id),
     };
     let root_tf = Transform::from_translate(-(rx as f32), -(ry as f32));
     render_node(root, &mut pm, wall_pm.as_deref(), now, root_tf, 1.0, ctx, false);
@@ -904,7 +907,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                         screen_x: if sample_wall { sx_px } else { 0 },
                         screen_y: if sample_wall { sy_px } else { 0 },
                         solid: *solid,
-                        wall_ptr: if sample_wall { bg_wall.map_or(0, |p| p.data().as_ptr() as usize) } else { 0 },
+                        wall_id: if sample_wall { ctx.wall_id } else { 0 },
                         tint_top: q_col(*tint_top),
                         tint_bot: q_col(*tint_bot),
                         rim: q_col(*rim),
@@ -941,7 +944,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                                 let ch = (by1 - by0).max(0) as u32;
                                 if cw > 0 && ch > 0 {
                                     if let Some(mut wtmp) = take_scratch(cw, ch) {
-                                        let paint = PixmapPaint { opacity: op, quality: FilterQuality::Nearest, ..Default::default() };
+                                        let paint = PixmapPaint { opacity: op, quality: FilterQuality::Bilinear, ..Default::default() };
                                         let sx = ctx.screen_w / wall.width().max(1) as f32;
                                         let sy = ctx.screen_h / wall.height().max(1) as f32;
                                         let wtf = Transform::from_row(sx, 0.0, 0.0, sy, -(ctx.ox + bx0 as f32), -(ctx.oy + by0 as f32));
@@ -1020,7 +1023,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                                     // 2) Wallpaper backdrop (nearest sample — wall is already blurred)
                                     if let Some(wall) = bg_wall.filter(|_| !*solid) {
                                         if let Some(mut wtmp) = take_scratch(pw, ph) {
-                                            let paint = PixmapPaint { opacity: 1.0, quality: FilterQuality::Nearest, ..Default::default() };
+                                            let paint = PixmapPaint { opacity: 1.0, quality: FilterQuality::Bilinear, ..Default::default() };
                                             let sx = ctx.screen_w / wall.width().max(1) as f32;
                                             let sy = ctx.screen_h / wall.height().max(1) as f32;
                                             let wtf = Transform::from_row(sx, 0.0, 0.0, sy, -(sx_px as f32), -(sy_px as f32));

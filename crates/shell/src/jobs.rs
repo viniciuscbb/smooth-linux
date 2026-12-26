@@ -61,8 +61,12 @@ pub enum Msg {
     Updated(Result<(), String>),
     /// The threads of T3 Code, if they could be read.
     Agents(Option<Vec<Agent>>),
-    /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
-    Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
+    /// A small picture of the desktop, its colour, blurred glass images, and unblurred base images by screen.
+    Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>, Vec<(isize, Pixels)>),
+    /// Live blurred behind-window backdrop for one monitor.
+    LiveBackdrop(isize, Pixels),
+    /// Desktop wallpaper or colour scheme changed in GNOME settings.
+    DesktopChanged,
     Wallpapers(Vec<String>),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
@@ -518,22 +522,81 @@ fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     })
 }
 
+/// Commands for the background live behind-window blur capturer.
+pub enum BackdropCmd {
+    /// Update unblurred quarter-res wallpapers used behind transparent/uncovered areas.
+    Base(Vec<(isize, Pixels)>),
+    /// Capture live behind-window blurred backdrop for visible glass regions on each screen.
+    Capture {
+        screens: Vec<(os::util::Monitor, Vec<(i32, i32, u32, u32)>)>,
+        dark: bool,
+        force: bool,
+    },
+}
+
+/// Persistent worker capturing live XComposite windows behind Smooth for `Glass::Live`.
+pub fn backdrop(link: &Link) -> Sender<BackdropCmd> {
+    let (tx, rx) = channel::<BackdropCmd>();
+    let link = link.clone();
+    thread("backdrop", move || {
+        let mut cap = os::backdrop::LiveCapturer::new();
+        let mut bases: std::collections::HashMap<isize, Pixels> = std::collections::HashMap::new();
+        let mut hashes: std::collections::HashMap<isize, u64> = std::collections::HashMap::new();
+        while let Ok(first) = rx.recv() {
+            let mut capture_req = None;
+            let mut apply = |cmd: BackdropCmd, capture_req: &mut Option<(Vec<(os::util::Monitor, Vec<(i32, i32, u32, u32)>)>, bool, bool)>| {
+                match cmd {
+                    BackdropCmd::Base(v) => {
+                        bases.clear();
+                        for (id, px) in v {
+                            bases.insert(id, px);
+                        }
+                        hashes.clear();
+                    }
+                    BackdropCmd::Capture { screens, dark, force } => {
+                        let prev_force = capture_req.as_ref().is_some_and(|c| c.2);
+                        *capture_req = Some((screens, dark, force || prev_force));
+                    }
+                }
+            };
+            apply(first, &mut capture_req);
+            while let Ok(next) = rx.try_recv() {
+                apply(next, &mut capture_req);
+            }
+            if let Some((screens, dark, force)) = capture_req {
+                for (m, regions) in screens {
+                    if let Some((px, hash)) = cap.capture(&m, &regions, bases.get(&m.id), dark) {
+                        if force || hashes.get(&m.id) != Some(&hash) {
+                            hashes.insert(m.id, hash);
+                            link.send(Msg::LiveBackdrop(m.id, px));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height.
 pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i32, i32)>) {
     let link = link.clone();
     thread("wallpaper", move || {
         let small = os::wallpaper::pixels(&os::wallpaper::current(main.0, main.1), 320, 180);
         let accent = smooth_core::color::accent(&small.rgba());
-        let blurred = screens
-            .into_iter()
-            .map(|(id, x, y, w, h)| {
-                let mut p = os::wallpaper::pixels(&os::wallpaper::current(x + w / 2, y + h / 2), (w / 8).max(1) as u32, (h / 8).max(1) as u32);
-                p.blur(9);
-                smooth_compose::effect::saturate_rgba(&mut p.bgra, 1.32);
-                (id, p)
-            })
-            .collect();
-        link.send(Msg::Wallpaper(small, accent, blurred));
+        let mut blurred = Vec::with_capacity(screens.len());
+        let mut raw = Vec::with_capacity(screens.len());
+        for (id, x, y, w, h) in screens {
+            let cw = ((w + 3) / 4).max(1) as u32;
+            let ch = ((h + 3) / 4).max(1) as u32;
+            let base = os::wallpaper::pixels(&os::wallpaper::current(x + w / 2, y + h / 2), cw, ch);
+            let mut frosted = base.clone();
+            frosted.blur(5);
+            smooth_compose::effect::saturate_bgra(&mut frosted.bgra, 1.48);
+            raw.push((id, base));
+            blurred.push((id, frosted));
+        }
+        link.send(Msg::Wallpaper(small, accent, blurred, raw));
     });
 }
 
