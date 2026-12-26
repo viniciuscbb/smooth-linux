@@ -310,24 +310,7 @@ pub fn put(v: &Visual, prop: Prop, val: f32) -> crate::Result<()> {
 
 pub fn go(v: &Visual, prop: Prop, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> crate::Result<()> {
     let now = Instant::now();
-    if let Some(f) = from {
-        v.put_val(prop, f, now);
-    }
-    if after.is_zero() {
-        v.spring_to(prop, to, on, now);
-    } else {
-        let start_val = from.unwrap_or_else(|| v.get_val(prop, now));
-        v.animate_kf(KeyframeAnim {
-            prop,
-            start: now,
-            delay: after,
-            duration: Duration::from_millis(220),
-            keys: vec![(0.0, start_val), (1.0, to)],
-            ease_out: true,
-            repeat: false,
-            auto_reverse: false,
-        });
-    }
+    v.spring_after(prop, from, to, on, after, now);
     Ok(())
 }
 

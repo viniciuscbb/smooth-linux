@@ -37,16 +37,16 @@
 ## Features
 
 - **Floating glass bar with islands:** apps, status/clock/weather, memory, CPU, disk, network, AI plan limits, GitHub activity, screen time, and wallpaper. Drag islands and apps to reorder; dock-style magnification on hover; live XComposite window previews.
-- **Pure-Rust compositor with caching:** `tiny-skia` + `cosmic-text` retained scene graph with analytical springs from `smooth-motion`, dirty-rectangle X11 updates, per-island glass/shadow cache, and 60 FPS frame pacing (8-island bar renders in ~**1.15 ms** warm average in release builds).
-- **Dynamic central pill:** shows currently playing media (MPRIS2) with animated waveform, running timer, upcoming calendar event, notifications, volume changes, mic/camera privacy indicator, and one-time login codes. Click it to open the **Home Panel**.
+- **Pure-Rust compositor with MIT-SHM & studio glass:** `tiny-skia` + `cosmic-text` retained scene graph with interruptible & delayed analytical springs from `smooth-motion`, spring-tracked dock lens magnification, smooth scroll-edge fades, vibrant saturated wallpaper glass, dual-layer Gaussian shadows at rest, zero-copy MIT-SHM X11 blits, dirty-rectangle updates, and 60 FPS frame pacing.
+- **Dynamic central pill:** shows currently playing media (MPRIS2, with local & HTTPS cover art and exact `SetPosition` scrubbing) with animated waveform, running timer, upcoming calendar event, notifications, volume changes, mic/camera privacy indicator, one-time login codes, and instant screenshot previews caught via XFixes + `Print`. Click it to open the **Home Panel**.
 - **Home panel:** media player with seeking, timer & focus mode, clipboard stash (drag & drop files/images/text), to-do list, notifications, and calendar.
-- **Start & Search (`Super`):** installed `.desktop` apps, Flatpaks, Steam games, recent files, calculator, web shortcuts (`timer 10`, `yt lo-fi`, `gh rust`), right-click menu to pin/launch/reveal/uninstall.
-- **Clipboard History (`Super`+`V`):** texts, links, colors, files, and image thumbnails via `xclip`.
-- **Alt+Tab Switcher:** visual window switcher with live thumbnails, filtering, and closing.
-- **Quick Settings (`Super`+`A`):** Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), audio outputs & per-app volume (`wpctl` / `pw-dump`), brightness (`xrandr`), power profiles (`powerprofilesctl`), system tray (StatusNotifierItem), and session actions.
+- **Start & Search (`Super` / `Super+S`):** installed `.desktop` apps, Flatpaks, Steam games, recent files, calculator, web shortcuts (`timer 10` / `temporizador 10`, `yt lo-fi`, `gh rust`), native Linux system settings pages (`gnome-control-center`, `zorin-appearance`, `gnome-system-monitor`, `baobab`, `update-manager`), right-click menu to pin/launch/reveal/uninstall.
+- **Clipboard History (`Super`+`V`):** instant event-driven XFixes watcher for texts, links, colors, files, and image thumbnails via `xclip`, automatically skipping password managers.
+- **Alt+Tab Switcher:** visual window switcher with live thumbnails, keyboard typing filter, arrow navigation, `Del` to close, and instant switch on `Alt` release.
+- **Quick Settings (`Super`+`A` / `Super+B`):** Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), audio outputs & real per-app PipeWire volume/mute mixer (`wpctl` / `pw-dump`), brightness (`xrandr`), direct Night Light toggle, crosshair color picker with `Esc` cancel, power profiles (`powerprofilesctl`), system tray (StatusNotifierItem with `IconPixmap` decoding), and session actions.
 - **Built-in Linux window & icon matching:** inspired by [PeppoDev/icon-matcher](https://github.com/PeppoDev/icon-matcher), matches X11 windows to `.desktop` entries across three tiers (deterministic `StartupWMClass`/`X-Flatpak`/Steam → executable/AppImage/`env` unwrapping → heuristic scoring), reads both Freedesktop (`theme/size/cat`) and WhiteSur/Papirus (`theme/cat/size`) icon layouts, supports extensionless AppImage icons, and falls back to X11 `_NET_WM_ICON` directly from the window.
-- **Crash-safe dock replacement:** hides `zorin-dash@zorinos.com`, `zorin-taskbar@zorinos.com`, `dash-to-dock`, `ubuntu-dock`, `dash-to-panel`, and `dock-from-dash` when run without `--try` — using locale-independent `gnome-extensions list --enabled` (with `gsettings` fallback). A detached watchdog process (`--guard` / `--watch`) automatically restores your original dock if Smooth quits, crashes, or is killed.
-- **System theming:** automatically reads GNOME/Zorin light/dark mode, accent color, clock format, animations setting, and wallpaper.
+- **Crash-safe dock & keybinding guard:** hides `zorin-dash@zorinos.com`, `zorin-taskbar@zorinos.com`, `dash-to-dock`, `ubuntu-dock`, `dash-to-panel`, and `dock-from-dash` and safely backs up any conflicting GNOME shortcuts in `~/.local/share/smooth/keys.json`. A detached watchdog (`--guard` / `--watch`) and `--restore` automatically bring back both your dock and original GNOME shortcuts on exit or crash.
+- **Native multilingual UI & theming:** automatically detects **English**, **Português (Brasil)**, and **Polski**, plus GNOME/Zorin light/dark mode, accent color, clock format, animations setting, and wallpaper.
 
 ---
 
@@ -165,11 +165,14 @@ gnome-extensions enable zorin-taskbar@zorinos.com
 
 | Shortcut | Action |
 |---|---|
-| <kbd>Super</kbd> | Open Start & Search |
+| <kbd>Super</kbd> / <kbd>Super</kbd>+<kbd>S</kbd> | Open Start & Search |
 | <kbd>Super</kbd>+<kbd>1</kbd>…<kbd>9</kbd> | Focus/launch app on the bar (+<kbd>Shift</kbd> for new window) |
 | <kbd>Super</kbd>+<kbd>A</kbd> | Open Quick Settings |
+| <kbd>Super</kbd>+<kbd>B</kbd> | Focus system tray icons in Quick Settings |
 | <kbd>Super</kbd>+<kbd>V</kbd> | Open Clipboard History |
-| <kbd>Alt</kbd>+<kbd>Tab</kbd> | Open window switcher |
+| <kbd>Alt</kbd>+<kbd>Tab</kbd> | Open window switcher (type to filter, <kbd>Del</kbd> closes) |
+| Volume keys | Show Smooth pill volume HUD |
+| <kbd>Print</kbd> | Capture screenshot into central pill |
 | Middle-click on app | New window (or close app if enabled in Settings) |
 | Right-click on bar / icon | Context menu |
 

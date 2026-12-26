@@ -26,7 +26,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
             let h = ui.para(tr("A floating bar instead of the taskbar, and one pill in the middle that turns into whatever you need: music, search, notes, a timer."), a, 14.0, c.dim);
             a.cut_top(h + 20.0);
             for (gl, t) in [
-                (g::KEYBOARD, tr("The Windows key opens Start and search")),
+                (g::KEYBOARD, tr("The Super key opens Start and search")),
                 (g::SHIELD, tr("No account, no tracking, everything stays on this PC")),
                 (g::RESTART, tr("Quit at any time and your taskbar comes back")),
             ] {
@@ -44,7 +44,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
             let set = |t: Theme| Act::Set(Rc::new(move |c| c.look.theme = t));
             ui.segments(
                 a.cut_top(42.0),
-                &[(tr("Dark").into(), t == Theme::Dark, set(Theme::Dark)), (tr("Light").into(), t == Theme::Light, set(Theme::Light)), (tr("Like Windows").into(), t == Theme::Auto, set(Theme::Auto))],
+                &[(tr("Dark").into(), t == Theme::Dark, set(Theme::Dark)), (tr("Light").into(), t == Theme::Light, set(Theme::Light)), (tr("Match system").into(), t == Theme::Auto, set(Theme::Auto))],
             );
             a.cut_top(14.0);
             ui.text(tr("Place on the screen"), a.cut_top(26.0), 12.5, 600, c.dim);
@@ -59,12 +59,12 @@ pub fn draw(ui: &mut Ui, step: u8) {
             let g = &st.cfg.general;
             type Row<'a> = (&'a str, &'a str, bool, Act);
             let rows: [Row; 3] = [
-                (tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), g.replace_taskbar, Act::Set(Rc::new(|c| c.general.replace_taskbar ^= true))),
-                (tr("Windows key and Alt+Tab"), tr("Open Start and the window switcher from here"), g.win_key && g.alt_tab, {
+                (tr("Replace the taskbar"), tr("The system dock hides while this runs"), g.replace_taskbar, Act::Set(Rc::new(|c| c.general.replace_taskbar ^= true))),
+                (tr("Super key and Alt+Tab"), tr("Open Start and the window switcher from here"), g.win_key && g.alt_tab, {
                     let on = !(g.win_key && g.alt_tab);
                     Act::Set(Rc::new(move |c| (c.general.win_key, c.general.alt_tab) = (on, on)))
                 }),
-                (tr("Start with Windows"), tr("Be there right after signing in"), st.autostart, Act::Autostart(!st.autostart)),
+                (tr("Start at login"), tr("Be there right after signing in"), st.autostart, Act::Autostart(!st.autostart)),
             ];
             for (t, s, on, act) in rows {
                 let r = a.cut_top(60.0).inset(0.0, 4.0);

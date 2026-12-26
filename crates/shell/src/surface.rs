@@ -168,10 +168,14 @@ impl Body {
     fn limit(&self) -> f32 {
         (self.total - self.area.h).max(0.0)
     }
-    /// Put the mark on the right edge where the scrolling has got to.
+    /// Put the mark on the right edge where the scrolling has got to, and update soft scroll edges.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
+        let limit = self.limit();
+        let fade_top = if limit > 0.0 && self.scroll > 1.0 { 22.0 * k } else { 0.0 };
+        let fade_bot = if limit > 0.0 && self.scroll + 1.0 < limit { 22.0 * k } else { 0.0 };
+        self.clip.set_fade(fade_top, fade_bot);
         let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
-        let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
+        let y = (self.area.h - h) * self.scroll / limit.max(1.0);
         self.thumb.set_size((3.0 * k).round(), h * k);
         glide(&self.thumb, ((self.area.w - 4.0) * k).round(), y * k, spring)
     }

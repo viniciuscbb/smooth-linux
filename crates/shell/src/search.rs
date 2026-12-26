@@ -5,7 +5,7 @@ use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::{calc, quickadd, search};
 
-/// Pages of Windows settings people look for, with words they might type.
+/// Pages of system settings people look for, with words they might type.
 const PAGES: &[(&str, &str, char)] = &[
     ("Display", "ms-settings:display", g::SCREEN),
     ("Sound", "ms-settings:sound", g::SPEAKER),
@@ -17,7 +17,7 @@ const PAGES: &[(&str, &str, char)] = &[
     ("Installed apps", "ms-settings:appsfeatures", g::APPS),
     ("Default apps", "ms-settings:defaultapps", g::APPS),
     ("Startup apps", "ms-settings:startupapps", g::APPS),
-    ("Windows Update", "ms-settings:windowsupdate", g::RESTART),
+    ("Software updates", "ms-settings:windowsupdate", g::RESTART),
     ("Power and sleep", "ms-settings:powersleep", g::POWER),
     ("Storage", "ms-settings:storagesense", g::DISK),
     ("Mouse", "ms-settings:mousetouchpad", g::SETTINGS),
@@ -27,7 +27,7 @@ const PAGES: &[(&str, &str, char)] = &[
     ("Printers and scanners", "ms-settings:printers", g::FILE),
     ("Accounts", "ms-settings:yourinfo", g::PERSON),
     ("Privacy and security", "ms-settings:privacy", g::SHIELD),
-    ("Windows Security", "windowsdefender:", g::SHIELD),
+    ("Security", "windowsdefender:", g::SHIELD),
     ("Night light", "ms-settings:nightlight", g::NIGHT),
     ("Taskbar", "ms-settings:taskbar", g::APPS),
     ("About this PC", "ms-settings:about", g::INFO),
@@ -47,10 +47,11 @@ pub fn app_hit(st: &State, id: &str, score: i32) -> Hit {
 /// Where the program of an app is.
 pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
     let a = st.app(id);
+    let is_path = |s: &str| s.starts_with('/') || s.contains(":\\");
     let act = match a {
         // A pinned program goes by its path.
-        None if id.contains(":\\") => Act::Reveal(id.into()),
-        Some(a) if a.target.contains(":\\") => Act::Reveal(a.target.clone()),
+        None if is_path(id) => Act::Reveal(id.into()),
+        Some(a) if is_path(&a.target) => Act::Reveal(a.target.clone()),
         Some(a) if !a.place.is_empty() => Act::Url(a.place.clone()),
         _ => return None,
     };
@@ -106,7 +107,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    if words.len() > 1 && ["timer", "minutnik"].contains(&words[0].to_lowercase().as_str()) {
+    if words.len() > 1 && ["timer", "minutnik", "temporizador"].contains(&words[0].to_lowercase().as_str()) {
         if let Some(s) = quickadd::duration(&words[1..].join(" ")) {
             v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
         }
@@ -133,7 +134,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Colour picker", g::PICKER, Act::ColorPicker),
-        ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
+        ("System Monitor", g::SPEED, Act::Url("taskmgr.exe".into())),
         ("Weather", g::SUN, Act::Open(What::Weather)),
     ];
     for (name, glyph, act) in commands {
@@ -146,7 +147,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     }
     for (name, url, glyph) in PAGES {
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
-            v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
+            v.push(hit(tr(name), tr("System settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
         }
     }
     for w in &st.wins {
@@ -194,6 +195,7 @@ mod tests {
         assert_eq!(first("notep"), "Notepad");
         assert_eq!(first("2+2*3"), "8");
         assert_eq!(first("timer 10"), "Timer 10m");
+        assert_eq!(first("temporizador 10"), "Timer 10m");
         assert_eq!(first("yt lofi beats"), "YouTube: lofi beats");
         assert_eq!(first("rust-lang.org"), "rust-lang.org");
         assert_eq!(first("shut"), "Shut down");
@@ -224,6 +226,7 @@ mod tests {
         (st.apps[1].id, st.apps[1].place) = ("Notion_x!App".into(), r"C:\Apps\Notion".into());
         assert!([at, "App settings"].iter().all(|t| what(&st, "Notion_x!App").contains(t)));
         assert!(what(&st, r"D:\tool.exe").contains(&at));
+        assert!(what(&st, "/usr/bin/tool").contains(&at));
     }
     /// Reads the sources, so that no text of the interface is forgotten.
     #[test]
@@ -242,8 +245,10 @@ mod tests {
         walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
         all.retain(|t| !t.contains("\").skip"));
         assert!(all.len() > 300);
-        let missing: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known(t)).collect();
-        assert!(missing.is_empty(), "{missing:?}");
+        let missing_pl: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known(t)).collect();
+        assert!(missing_pl.is_empty(), "missing in pl.txt: {missing_pl:?}");
+        let missing_pt: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known_pt(t)).collect();
+        assert!(missing_pt.is_empty(), "missing in pt.txt: {missing_pt:?}");
     }
     #[test]
     fn the_web_is_always_an_option() {

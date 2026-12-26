@@ -76,7 +76,7 @@ pub fn draw(ui: &mut Ui) {
         // Behind a menu, so that no single click turns the computer off.
         (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),
         (g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
-        (g::SETTINGS, tr("Windows settings"), Act::Url("ms-settings:".into())),
+        (g::SETTINGS, tr("System settings"), Act::Url("ms-settings:".into())),
     ] {
         let b = foot.cut_right(40.0);
         ui.icon_button(b.center(36.0, 36.0), gl, l, act).tip = Some(l.into());

@@ -81,13 +81,32 @@ pub fn short_path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-pub(crate) fn gsettings_get(schema: &str, key: &str) -> Option<String> {
+pub(crate) fn gsettings_raw_get(schema: &str, key: &str) -> Option<String> {
     let out = Command::new("gsettings").args(["get", schema, key]).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub(crate) fn gsettings_get(schema: &str, key: &str) -> Option<String> {
+    let s = gsettings_raw_get(schema, key)?;
     Some(s.trim_matches('\'').to_string())
+}
+
+pub fn system_lang() -> &'static str {
+    let lang = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+        .to_lowercase();
+    if lang.starts_with("pt") {
+        "pt"
+    } else if lang.starts_with("pl") {
+        "pl"
+    } else {
+        "en"
+    }
 }
 
 pub(crate) fn gsettings_set(schema: &str, key: &str, value: &str) -> bool {
@@ -248,21 +267,132 @@ pub fn monitor_at(x: i32, y: i32) -> isize {
         .map_or(1, |m| m.id)
 }
 
-pub fn pressed(_k: u16) -> bool {
-    false
+pub fn pressed(k: u16) -> bool {
+    let syms: &[u32] = match k {
+        0x1B => &[0xff1b],         // Escape
+        0x10 => &[0xffe1, 0xffe2], // Shift_L / Shift_R
+        0x11 => &[0xffe3, 0xffe4], // Control_L / Control_R
+        0x12 => &[0xffe9, 0xffea], // Alt_L / Alt_R
+        0x09 => &[0xff09],         // Tab
+        0x0D => &[0xff0d, 0xff8d], // Return
+        0x20 => &[0x0020],         // Space
+        _ => return false,
+    };
+    with_x_util(|conn, _, _| {
+        let min = conn.setup().min_keycode;
+        let max = conn.setup().max_keycode;
+        let map = xproto::get_keyboard_mapping(conn, min, max - min + 1).ok()?.reply().ok()?;
+        let km = xproto::query_keymap(conn).ok()?.reply().ok()?;
+        let kpk = map.keysyms_per_keycode as usize;
+        if kpk == 0 {
+            return Some(false);
+        }
+        for i in 0..=(max - min) as usize {
+            let kc = min + i as u8;
+            let down = km.keys[(kc / 8) as usize] & (1 << (kc % 8)) != 0;
+            if !down {
+                continue;
+            }
+            for j in 0..kpk {
+                if let Some(sym) = map.keysyms.get(i * kpk + j) {
+                    if syms.contains(sym) {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
+    })
+    .unwrap_or(false)
+}
+
+fn spawn_detached(bin: &str, args: &[&str]) -> bool {
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// Map legacy `ms-settings:*` / `windowsdefender:` / `taskmgr.exe` targets to native Linux desktop apps.
+pub fn linux_settings_cmd(target: &str) -> Option<(&'static str, &'static [&'static str])> {
+    if target.eq_ignore_ascii_case("taskmgr.exe") {
+        return Some(("gnome-system-monitor", &[]));
+    }
+    if target.starts_with("windowsdefender:") {
+        return Some(("gnome-control-center", &["privacy"]));
+    }
+    let rest = target.strip_prefix("ms-settings:")?;
+    let page = rest.split('?').next().unwrap_or(rest);
+    Some(match page {
+        "" => ("gnome-control-center", &[]),
+        "display" => ("gnome-control-center", &["display"]),
+        "sound" => ("gnome-control-center", &["sound"]),
+        "bluetooth" => ("gnome-control-center", &["bluetooth"]),
+        "network-wifi" => ("gnome-control-center", &["wifi"]),
+        "network" => ("gnome-control-center", &["network"]),
+        "personalization-background" => ("gnome-control-center", &["background"]),
+        "personalization-colors" | "taskbar" => ("zorin-appearance", &[]),
+        "appsfeatures" | "appsfeatures-app" | "defaultapps" => ("gnome-control-center", &["applications"]),
+        "startupapps" => ("gnome-session-properties", &[]),
+        "windowsupdate" => ("update-manager", &[]),
+        "powersleep" => ("gnome-control-center", &["power"]),
+        "storagesense" => ("baobab", &[]),
+        "mousetouchpad" => ("gnome-control-center", &["mouse"]),
+        "easeofaccess-keyboard" => ("gnome-control-center", &["keyboard"]),
+        "easeofaccess" => ("gnome-control-center", &["universal-access"]),
+        "regionlanguage" => ("gnome-control-center", &["system", "region"]),
+        "dateandtime" => ("gnome-control-center", &["system", "datetime"]),
+        "yourinfo" => ("gnome-control-center", &["system", "users"]),
+        "about" => ("gnome-control-center", &["system", "about"]),
+        "printers" => ("gnome-control-center", &["printers"]),
+        "privacy" | "privacy-location" => ("gnome-control-center", &["privacy"]),
+        "notifications" | "privacy-notifications" => ("gnome-control-center", &["notifications"]),
+        _ => ("gnome-control-center", &[]),
+    })
 }
 
 pub fn open(target: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    Command::new("xdg-open")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    if target.starts_with("ms-screenclip:") {
+        crate::keys::mark_snip();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+        if (desktop.contains("gnome") || desktop.contains("zorin")) && crate::keys::press_print() {
+            return true;
+        }
+        return spawn_detached("gnome-screenshot", &["-i"])
+            || spawn_detached("flameshot", &["gui"])
+            || spawn_detached("spectacle", &[])
+            || spawn_detached("xfce4-screenshooter", &[])
+            || crate::keys::press_print();
+    }
+    if target == "ms-settings:nightlight" {
+        if let Some(cur) = gsettings_get("org.gnome.settings-daemon.plugins.color", "night-light-enabled") {
+            let next = if cur == "true" { "false" } else { "true" };
+            if gsettings_set("org.gnome.settings-daemon.plugins.color", "night-light-enabled", next) {
+                return true;
+            }
+        }
+        return spawn_detached("gnome-control-center", &["display"]);
+    }
+    if let Some((bin, args)) = linux_settings_cmd(target) {
+        if spawn_detached(bin, args) {
+            return true;
+        }
+        // Clean fallbacks for non-Zorin GNOME desktops.
+        return match bin {
+            "zorin-appearance" => spawn_detached("gnome-control-center", &["background"]),
+            "update-manager" => spawn_detached("gnome-software", &["--mode=updates"]),
+            "baobab" => spawn_detached("gnome-disks", &[]),
+            "gnome-session-properties" => spawn_detached("gnome-control-center", &["applications"]),
+            _ => spawn_detached("gnome-control-center", &[]),
+        };
+    }
+    spawn_detached("xdg-open", &[target])
 }
 
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
@@ -439,5 +569,19 @@ mod tests {
     #[test]
     fn split_args_handles_quotes() {
         assert_eq!(split_args("--foo \"bar baz\" 'qux'"), vec!["--foo", "bar baz", "qux"]);
+    }
+    #[test]
+    fn linux_settings_uris_map_to_native_tools() {
+        assert_eq!(linux_settings_cmd("ms-settings:display"), Some(("gnome-control-center", &["display"][..])));
+        assert_eq!(linux_settings_cmd("ms-settings:sound"), Some(("gnome-control-center", &["sound"][..])));
+        assert_eq!(linux_settings_cmd("ms-settings:bluetooth"), Some(("gnome-control-center", &["bluetooth"][..])));
+        assert_eq!(linux_settings_cmd("ms-settings:network-wifi"), Some(("gnome-control-center", &["wifi"][..])));
+        assert_eq!(linux_settings_cmd("ms-settings:personalization-colors"), Some(("zorin-appearance", &[][..])));
+        assert_eq!(linux_settings_cmd("ms-settings:taskbar"), Some(("zorin-appearance", &[][..])));
+        assert_eq!(linux_settings_cmd("ms-settings:windowsupdate"), Some(("update-manager", &[][..])));
+        assert_eq!(linux_settings_cmd("ms-settings:storagesense"), Some(("baobab", &[][..])));
+        assert_eq!(linux_settings_cmd("taskmgr.exe"), Some(("gnome-system-monitor", &[][..])));
+        assert_eq!(linux_settings_cmd("windowsdefender:"), Some(("gnome-control-center", &["privacy"][..])));
+        assert_eq!(linux_settings_cmd("https://example.com"), None);
     }
 }

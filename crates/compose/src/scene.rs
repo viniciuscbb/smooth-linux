@@ -173,6 +173,14 @@ fn cached_rounded_mask(w: u32, h: u32, rad: f32) -> Option<Rc<tiny_skia::Mask>> 
     Some(rc)
 }
 
+#[derive(Clone, Copy)]
+pub struct DelayedSpring {
+    pub prop: Prop,
+    pub to: f32,
+    pub spring: Spring,
+    pub start_at: Instant,
+}
+
 pub struct Node {
     pub x: Animated,
     pub y: Animated,
@@ -190,22 +198,22 @@ pub struct Node {
     pub content: NodeContent,
     pub children: Vec<Visual>,
     pub kf: Vec<KeyframeAnim>,
+    pub delayed: Vec<DelayedSpring>,
     pub fade_top: f32,
     pub fade_bottom: f32,
-    /// Optional lens magnification binding: `(props_ptr, item_center_x, reach, max_scale)`.
+    /// Optional lens magnification binding: `(lens_state, reach, max_scale)`.
     pub lens: Option<(Rc<RefCell<LensState>>, f32, f32)>,
     glass_cache: RefCell<Option<GlassCache>>,
 }
 
 pub struct LensState {
-    pub x: f32,
-    pub strength: f32,
-    pub anim: Option<KeyframeAnim>,
+    pub x: Animated,
+    pub strength: Animated,
 }
 
 impl Default for LensState {
     fn default() -> Self {
-        Self { x: 0.0, strength: 0.0, anim: None }
+        Self { x: Animated::new(0.0), strength: Animated::new(0.0) }
     }
 }
 
@@ -231,6 +239,7 @@ impl Visual {
             content: NodeContent::Empty,
             children: vec![],
             kf: vec![],
+            delayed: vec![],
             fade_top: 0.0,
             fade_bottom: 0.0,
             lens: None,
@@ -240,23 +249,27 @@ impl Visual {
     pub fn set_offset(&self, x: f32, y: f32) {
         let mut n = self.0.borrow_mut();
         n.kf.retain(|k| k.prop != Prop::OffsetX && k.prop != Prop::OffsetY);
+        n.delayed.retain(|d| d.prop != Prop::OffsetX && d.prop != Prop::OffsetY);
         n.x.set(x);
         n.y.set(y);
     }
     pub fn set_size(&self, w: f32, h: f32) {
         let mut n = self.0.borrow_mut();
+        n.delayed.retain(|d| d.prop != Prop::Width && d.prop != Prop::Height);
         n.w.set(w);
         n.h.set(h);
     }
     pub fn set_scale(&self, sx: f32, sy: f32) {
         let mut n = self.0.borrow_mut();
         n.kf.retain(|k| k.prop != Prop::ScaleX && k.prop != Prop::ScaleY);
+        n.delayed.retain(|d| d.prop != Prop::ScaleX && d.prop != Prop::ScaleY);
         n.scale_x.set(sx);
         n.scale_y.set(sy);
     }
     pub fn set_opacity(&self, op: f32) {
         let mut n = self.0.borrow_mut();
         n.kf.retain(|k| k.prop != Prop::Opacity);
+        n.delayed.retain(|d| d.prop != Prop::Opacity);
         n.opacity.set(op.clamp(0.0, 1.0));
     }
     pub fn set_center(&self, cx: f32, cy: f32) {
@@ -271,10 +284,16 @@ impl Visual {
     pub fn set_rotation(&self, deg: f32) {
         let mut n = self.0.borrow_mut();
         n.kf.retain(|k| k.prop != Prop::Rotation);
+        n.delayed.retain(|d| d.prop != Prop::Rotation);
         n.rotation.set(deg);
     }
     pub fn set_clip(&self, mode: ClipMode) {
         self.0.borrow_mut().clip = mode;
+    }
+    pub fn set_fade(&self, top: f32, bottom: f32) {
+        let mut n = self.0.borrow_mut();
+        n.fade_top = top.max(0.0);
+        n.fade_bottom = bottom.max(0.0);
     }
     pub fn clear_children(&self) {
         self.0.borrow_mut().children.clear();
@@ -295,14 +314,32 @@ impl Visual {
     pub fn spring_to(&self, prop: Prop, target: f32, spring: Option<Spring>, now: Instant) {
         let mut n = self.0.borrow_mut();
         n.kf.retain(|k| k.prop != prop);
+        n.delayed.retain(|d| d.prop != prop);
         let a = prop_mut(&mut n, prop);
         a.go(now, target, spring);
+    }
+    pub fn spring_after(&self, prop: Prop, from: Option<f32>, target: f32, spring: Option<Spring>, delay: Duration, now: Instant) {
+        let mut n = self.0.borrow_mut();
+        n.kf.retain(|k| k.prop != prop);
+        n.delayed.retain(|d| d.prop != prop);
+        if let Some(f) = from {
+            prop_mut(&mut n, prop).set(f);
+        }
+        match (spring, delay.is_zero()) {
+            (Some(sp), false) => {
+                n.delayed.push(DelayedSpring { prop, to: target, spring: sp, start_at: now + delay });
+            }
+            (sp, _) => {
+                prop_mut(&mut n, prop).go(now, target, sp);
+            }
+        }
     }
     pub fn animate_kf(&self, anim: KeyframeAnim) {
         let mut n = self.0.borrow_mut();
         let prop = anim.prop;
         let repeat = anim.repeat;
         n.kf.retain(|k| k.prop != prop);
+        n.delayed.retain(|d| d.prop != prop);
         if !repeat && anim.duration.is_zero() && anim.delay.is_zero() {
             if let Some(&(_, end_val)) = anim.keys.last() {
                 prop_mut(&mut n, prop).set(end_val);
@@ -314,6 +351,7 @@ impl Visual {
     pub fn put_val(&self, prop: Prop, v: f32, _now: Instant) {
         let mut n = self.0.borrow_mut();
         n.kf.retain(|k| k.prop != prop);
+        n.delayed.retain(|d| d.prop != prop);
         prop_mut(&mut n, prop).set(v);
     }
     pub fn get_val(&self, prop: Prop, now: Instant) -> f32 {
@@ -372,7 +410,7 @@ pub fn has_active(root: &Visual, now: Instant) -> bool {
         || !n.opacity.settled(now)
         || !n.rotation.settled(now)
         || !n.radius.settled(now);
-    if any_spring || !n.kf.is_empty() {
+    if any_spring || !n.kf.is_empty() || !n.delayed.is_empty() {
         return true;
     }
     if let NodeContent::Wave { levels, .. } = &n.content {
@@ -381,16 +419,31 @@ pub fn has_active(root: &Visual, now: Instant) -> bool {
         }
     }
     if let Some((ls, _, _)) = &n.lens {
-        if ls.borrow().anim.is_some() {
+        let s = ls.borrow();
+        if !s.x.settled(now) || !s.strength.settled(now) {
             return true;
         }
     }
     n.children.iter().any(|c| has_active(c, now))
 }
 
-/// Settle finished keyframe animations inside the tree so `has_active` goes false cleanly.
+/// Settle finished keyframe animations and trigger due delayed springs inside the tree.
 pub fn tick_tree(root: &Visual, now: Instant) {
     let mut n = root.0.borrow_mut();
+    if !n.delayed.is_empty() {
+        let mut due = vec![];
+        n.delayed.retain(|d| {
+            if now >= d.start_at {
+                due.push(*d);
+                false
+            } else {
+                true
+            }
+        });
+        for d in due {
+            prop_mut(&mut n, d.prop).go(d.start_at, d.to, Some(d.spring));
+        }
+    }
     let finished: Vec<(Prop, f32)> = n
         .kf
         .iter()
@@ -403,16 +456,6 @@ pub fn tick_tree(root: &Visual, now: Instant) {
         n.kf.retain(|k| !k.sample(now).1);
         for (p, v) in finished {
             prop_mut(&mut n, p).set(v);
-        }
-    }
-    if let Some((ls, _, _)) = &n.lens {
-        let mut s = ls.borrow_mut();
-        if let Some(a) = s.anim.clone() {
-            let (v, done) = a.sample(now);
-            s.strength = v;
-            if done {
-                s.anim = None;
-            }
         }
     }
     let kids = n.children.clone();
@@ -502,16 +545,17 @@ fn node_transform(n: &Node, now: Instant, parent_tf: Transform) -> (Transform, f
     let rot = node_val(n, Prop::Rotation, n.rotation.value(now), now);
     let radius = node_val(n, Prop::Radius, n.radius.value(now), now);
 
-    // Dock pointer lens magnification
+    // Dock pointer lens magnification (smooth spring-tracked X & strength)
     if let Some((ls, reach, max_k)) = &n.lens {
         let s = ls.borrow();
-        if s.strength > 0.005 {
+        let strength = s.strength.value(now);
+        if strength > 0.005 {
             let cx = x + w * 0.5;
-            let d = (s.x - cx).abs();
+            let d = (s.x.value(now) - cx).abs();
             if d < *reach {
                 let u = (1.0 - d / *reach).clamp(0.0, 1.0);
                 let curve = u * u * (3.0 - 2.0 * u);
-                let k = 1.0 + (*max_k - 1.0) * curve * s.strength;
+                let k = 1.0 + (*max_k - 1.0) * curve * strength;
                 sx *= k;
                 sy *= k;
             }
@@ -562,6 +606,74 @@ fn walk_bounds(v: &Visual, now: Instant, parent_tf: Transform, parent_op: f32, a
     }
 }
 
+thread_local! {
+    static COMPOSITE_BUF: RefCell<Option<Pixmap>> = const { RefCell::new(None) };
+    static SCRATCH_POOL: RefCell<Vec<Pixmap>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_scratch(w: u32, h: u32) -> Option<Pixmap> {
+    let hit = SCRATCH_POOL.with_borrow_mut(|pool| {
+        pool.iter().position(|p| p.width() == w && p.height() == h).map(|i| pool.swap_remove(i))
+    });
+    if let Some(mut pm) = hit {
+        pm.fill(tiny_skia::Color::TRANSPARENT);
+        return Some(pm);
+    }
+    Pixmap::new(w, h)
+}
+
+fn return_scratch(pm: Pixmap) {
+    SCRATCH_POOL.with_borrow_mut(|pool| {
+        if pool.len() < 8 {
+            pool.push(pm);
+        }
+    });
+}
+
+/// Apply smoothstep top and bottom alpha fade ramps to a premultiplied RGBA `Pixmap` in place.
+fn apply_edge_fade_inplace(pm: &mut Pixmap, fade_top: f32, fade_bottom: f32) {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let ft = (fade_top.round() as usize).min(h / 2);
+    let fb = (fade_bottom.round() as usize).min(h / 2);
+    let data = pm.data_mut();
+    let stride = w * 4;
+    if ft > 0 {
+        for y in 0..ft {
+            let u = (y as f32 + 0.5) / ft as f32;
+            let k = (u * u * (3.0 - 2.0 * u) * 255.0).round() as u16;
+            for px in data[y * stride..(y + 1) * stride].chunks_exact_mut(4) {
+                if px[3] == 0 {
+                    continue;
+                }
+                px[0] = ((px[0] as u16 * k + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * k + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * k + 127) / 255) as u8;
+                px[3] = ((px[3] as u16 * k + 127) / 255) as u8;
+            }
+        }
+    }
+    if fb > 0 {
+        for i in 0..fb {
+            let y = h - 1 - i;
+            let u = (i as f32 + 0.5) / fb as f32;
+            let k = (u * u * (3.0 - 2.0 * u) * 255.0).round() as u16;
+            for px in data[y * stride..(y + 1) * stride].chunks_exact_mut(4) {
+                if px[3] == 0 {
+                    continue;
+                }
+                px[0] = ((px[0] as u16 * k + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * k + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * k + 127) / 255) as u8;
+                px[3] = ((px[3] as u16 * k + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// Composite `root` into `target` (premultiplied RGBA). `bg_wall` is the already-blurred
 /// wallpaper pixmap at the same resolution as `target`, if available.
 pub fn composite_into(root: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: Instant) {
@@ -572,11 +684,11 @@ pub fn composite_into(root: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixma
         ox: 0.0,
         oy: 0.0,
     };
-    render_node(root, target, bg_wall, now, Transform::identity(), 1.0, ctx);
+    render_node(root, target, bg_wall, now, Transform::identity(), 1.0, ctx, false);
 }
 
 /// Composite only `region = (rx, ry, rw, rh)` of the `screen_w × screen_h` canvas into a compact
-/// premultiplied **BGRA** buffer ready for X11 `PutImage`.
+/// premultiplied **BGRA** buffer ready for X11 `PutImage` / MIT-SHM.
 pub fn composite_region_bgra(
     root: &Visual,
     screen_w: u32,
@@ -587,9 +699,21 @@ pub fn composite_region_bgra(
     now: Instant,
 ) -> Vec<u8> {
     let (rx, ry, rw, rh) = region;
-    let Some(mut pm) = Pixmap::new(rw.max(1), rh.max(1)) else {
+    let rw = rw.max(1);
+    let rh = rh.max(1);
+    let mut pm = COMPOSITE_BUF
+        .with_borrow_mut(|slot| {
+            if slot.as_ref().is_some_and(|p| p.width() == rw && p.height() == rh) {
+                slot.take()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| Pixmap::new(rw, rh).unwrap_or_else(|| Pixmap::new(1, 1).unwrap()));
+    if pm.width() != rw || pm.height() != rh {
         return vec![];
-    };
+    }
+    pm.fill(tiny_skia::Color::TRANSPARENT);
     tick_tree(root, now);
     let wall_pm = bg_wall.and_then(|b| b.pixmap());
     let ctx = RenderCtx {
@@ -599,7 +723,7 @@ pub fn composite_region_bgra(
         oy: ry as f32,
     };
     let root_tf = Transform::from_translate(-(rx as f32), -(ry as f32));
-    render_node(root, &mut pm, wall_pm.as_deref(), now, root_tf, 1.0, ctx);
+    render_node(root, &mut pm, wall_pm.as_deref(), now, root_tf, 1.0, ctx, false);
 
     for (r, radius, bmp) in thumbs {
         if r.w <= 1.0 || r.h <= 1.0 || bmp.w == 0 || bmp.h == 0 {
@@ -622,14 +746,14 @@ pub fn composite_region_bgra(
             let cw = (bx1 - bx0).max(0) as u32;
             let ch = (by1 - by0).max(0) as u32;
             if cw > 0 && ch > 0 {
-                if let (Some(mut tmp), Some(mut mask)) = (Pixmap::new(cw, ch), tiny_skia::Mask::new(cw, ch)) {
+                if let Some(mut tmp) = take_scratch(cw, ch) {
                     let tf = Transform::from_row(sx, 0.0, 0.0, sy, lx - bx0 as f32, ly - by0 as f32);
                     tmp.draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, None);
-                    if let Some(path) = icons::rounded_rect(lx - bx0 as f32, ly - by0 as f32, r.w, r.h, *radius) {
-                        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+                    if let Some(mask) = cached_rounded_mask(cw, ch, *radius) {
                         apply_mask_inplace(&mut tmp, &mask);
                     }
                     pm.draw_pixmap(bx0, by0, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                    return_scratch(tmp);
                     continue;
                 }
             }
@@ -637,8 +761,9 @@ pub fn composite_region_bgra(
         let tf = Transform::from_row(sx, 0.0, 0.0, sy, lx, ly);
         pm.draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, None);
     }
-    let mut out = pm.take();
+    let mut out = pm.data().to_vec();
     effect::swap_rb(&mut out);
+    COMPOSITE_BUF.with_borrow_mut(|slot| *slot = Some(pm));
     out
 }
 
@@ -669,7 +794,7 @@ fn node_val(n: &Node, prop: Prop, base: f32, now: Instant) -> f32 {
     base
 }
 
-fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: Instant, parent_tf: Transform, parent_op: f32, ctx: RenderCtx) {
+fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: Instant, parent_tf: Transform, parent_op: f32, ctx: RenderCtx, parent_animating: bool) {
     let n = v.0.borrow();
     if !n.visible {
         return;
@@ -678,6 +803,12 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
     if op <= 0.002 {
         return;
     }
+    let node_animating = parent_animating
+        || !n.x.settled(now)
+        || !n.y.settled(now)
+        || !n.w.settled(now)
+        || !n.h.settled(now)
+        || !n.radius.settled(now);
     let (tf, w, h, radius) = node_transform(&n, now, parent_tf);
 
     match &n.content {
@@ -780,117 +911,217 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                     };
                     let mut cache_slot = n.glass_cache.borrow_mut();
                     let needs_bake = cache_slot.as_ref().is_none_or(|c| c.key != key);
-                    if needs_bake {
-                        let cw = pw + (pad * 2) as u32;
-                        let ch = ph + (pad * 2) as u32;
-                        if let Some(mut cpm) = Pixmap::new(cw, ch) {
-                            let pf = pad as f32;
-                            // 1) Smooth Gaussian drop shadow (computed only on cache miss)
-                            if has_shadow {
-                                let dy = *shadow_reach * 0.16;
-                                if let Some(sp) = icons::rounded_rect(pf, pf + dy, pw as f32, ph as f32, rad) {
+                    if needs_bake && node_animating {
+                        // Fast 60 FPS morph path: soft 3-pass shadow + nearest wallpaper + tint + sheen + rim,
+                        // avoiding expensive per-frame Gaussian shadow blur while sliding/resizing.
+                        drop(cache_slot);
+                        if has_shadow {
+                            for i in 0..3 {
+                                let t = (i + 1) as f32 / 3.0;
+                                let spread = *shadow_reach * t * 0.45;
+                                let dy = *shadow_reach * t * 0.22;
+                                let a = *shadow_alpha * op * (1.0 - t * 0.65) * 0.40;
+                                if let Some(sp) = icons::rounded_rect(-spread, -spread + dy, w + spread * 2.0, h + spread * 2.0, rad + spread * 0.7) {
                                     let mut paint = Paint::default();
-                                    paint.set_color(sk_col(Color::BLACK.alpha(*shadow_alpha * 0.72)));
+                                    paint.set_color(sk_col(Color::BLACK.alpha(a)));
                                     paint.anti_alias = true;
-                                    cpm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
-                                    let sigma = (*shadow_reach * 0.32).clamp(3.0, 12.0);
-                                    let cwu = cw as usize;
-                                    let chu = ch as usize;
-                                    effect::blur_region_inplace(cpm.data_mut(), cwu, chu, 0, 0, cwu, chu, sigma);
+                                    target.fill_path(&sp, &paint, FillRule::Winding, tf, None);
                                 }
                             }
-                            if let Some(path) = icons::rounded_rect(0.0, 0.0, pw as f32, ph as f32, rad) {
-                                let body_tf = Transform::from_translate(pf, pf);
-                                // 2) Wallpaper backdrop (nearest sample — wall is already blurred)
-                                if let Some(wall) = bg_wall.filter(|_| !*solid) {
-                                    if let Some(mut wtmp) = Pixmap::new(pw, ph) {
-                                        let paint = PixmapPaint { opacity: 1.0, quality: FilterQuality::Nearest, ..Default::default() };
+                        }
+                        if let Some(path) = icons::rounded_rect(0.0, 0.0, w, h, rad) {
+                            if let Some(wall) = bg_wall.filter(|_| !*solid) {
+                                let bx0 = tf.tx.floor().max(0.0) as i32;
+                                let by0 = tf.ty.floor().max(0.0) as i32;
+                                let bx1 = (tf.tx + w * tf.sx).ceil().min(target.width() as f32) as i32;
+                                let by1 = (tf.ty + h * tf.sy).ceil().min(target.height() as f32) as i32;
+                                let cw = (bx1 - bx0).max(0) as u32;
+                                let ch = (by1 - by0).max(0) as u32;
+                                if cw > 0 && ch > 0 {
+                                    if let Some(mut wtmp) = take_scratch(cw, ch) {
+                                        let paint = PixmapPaint { opacity: op, quality: FilterQuality::Nearest, ..Default::default() };
                                         let sx = ctx.screen_w / wall.width().max(1) as f32;
                                         let sy = ctx.screen_h / wall.height().max(1) as f32;
-                                        let wtf = Transform::from_row(sx, 0.0, 0.0, sy, -(sx_px as f32), -(sy_px as f32));
+                                        let wtf = Transform::from_row(sx, 0.0, 0.0, sy, -(ctx.ox + bx0 as f32), -(ctx.oy + by0 as f32));
                                         wtmp.draw_pixmap(0, 0, wall.as_ref(), &paint, wtf, None);
-                                        if let Some(mask) = cached_rounded_mask(pw, ph, rad) {
+                                        if let Some(mut mask) = tiny_skia::Mask::new(cw, ch) {
+                                            mask.fill_path(&path, FillRule::Winding, true, tf.post_translate(-bx0 as f32, -by0 as f32));
                                             apply_mask_inplace(&mut wtmp, &mask);
                                         }
-                                        cpm.draw_pixmap(pad, pad, wtmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                                        target.draw_pixmap(bx0, by0, wtmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                                        return_scratch(wtmp);
                                     }
                                 }
-                                // 3) Tint vertical gradient fill (top → bottom)
-                                let mut paint = Paint::default();
-                                paint.anti_alias = true;
-                                let gstops = vec![
-                                    GradientStop::new(0.0, sk_col(*tint_top)),
-                                    GradientStop::new(1.0, sk_col(*tint_bot)),
+                            }
+                            let mut paint = Paint::default();
+                            paint.anti_alias = true;
+                            let gstops = vec![
+                                GradientStop::new(0.0, sk_col(tint_top.alpha(tint_top.a * op))),
+                                GradientStop::new(1.0, sk_col(tint_bot.alpha(tint_bot.a * op))),
+                            ];
+                            if let Some(shader) = tiny_skia::LinearGradient::new(Point::from_xy(0.0, 0.0), Point::from_xy(0.0, h), gstops, SpreadMode::Pad, Transform::identity()) {
+                                paint.shader = shader;
+                            } else {
+                                paint.set_color(sk_col(tint_top.alpha(tint_top.a * op)));
+                            }
+                            target.fill_path(&path, &paint, FillRule::Winding, tf, None);
+                            if !*solid {
+                                let sheen_stops = vec![
+                                    GradientStop::new(0.0, sk_col(Color::WHITE.alpha(0.11 * op))),
+                                    GradientStop::new(0.32, sk_col(Color::WHITE.alpha(0.0))),
                                 ];
-                                if let Some(shader) = tiny_skia::LinearGradient::new(
-                                    Point::from_xy(0.0, 0.0),
-                                    Point::from_xy(0.0, ph as f32),
-                                    gstops,
-                                    SpreadMode::Pad,
-                                    Transform::identity(),
-                                ) {
-                                    paint.shader = shader;
-                                } else {
-                                    paint.set_color(sk_col(*tint_top));
+                                if let Some(shader) = tiny_skia::LinearGradient::new(Point::from_xy(0.0, 0.0), Point::from_xy(0.0, h), sheen_stops, SpreadMode::Pad, Transform::identity()) {
+                                    let mut sp = Paint::default();
+                                    sp.shader = shader;
+                                    sp.anti_alias = true;
+                                    target.fill_path(&path, &sp, FillRule::Winding, tf, None);
                                 }
-                                cpm.fill_path(&path, &paint, FillRule::Winding, body_tf, None);
-                                // 4) Subtle specular inner top sheen
-                                if !*solid {
-                                    let sheen_stops = vec![
-                                        GradientStop::new(0.0, sk_col(Color::WHITE.alpha(0.09))),
-                                        GradientStop::new(0.35, sk_col(Color::WHITE.alpha(0.0))),
+                            }
+                            if rim.a > 0.005 {
+                                if let Some(rp) = icons::rounded_rect(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
+                                    let mut rpaint = Paint::default();
+                                    rpaint.set_color(sk_col(rim.alpha(rim.a * op)));
+                                    rpaint.anti_alias = true;
+                                    target.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, tf, None);
+                                }
+                            }
+                        }
+                    } else {
+                        if needs_bake {
+                            let cw = pw + (pad * 2) as u32;
+                            let ch = ph + (pad * 2) as u32;
+                            if let Some(mut cpm) = Pixmap::new(cw, ch) {
+                                let pf = pad as f32;
+                                // 1) Dual-layer studio drop shadow (wide ambient blur + tight contact shadow)
+                                if has_shadow {
+                                    let dy = *shadow_reach * 0.20;
+                                    if let Some(sp) = icons::rounded_rect(pf, pf + dy, pw as f32, ph as f32, rad) {
+                                        let mut paint = Paint::default();
+                                        paint.set_color(sk_col(Color::BLACK.alpha(*shadow_alpha * 0.72)));
+                                        paint.anti_alias = true;
+                                        cpm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+                                        let sigma = (*shadow_reach * 0.34).clamp(3.0, 13.0);
+                                        let cwu = cw as usize;
+                                        let chu = ch as usize;
+                                        effect::blur_region_inplace(cpm.data_mut(), cwu, chu, 0, 0, cwu, chu, sigma);
+                                    }
+                                    // Tight subtle contact shadow directly below glass edge
+                                    if let Some(cp) = icons::rounded_rect(pf - 0.5, pf + 1.2, pw as f32 + 1.0, ph as f32 + 0.5, rad + 0.5) {
+                                        let mut paint = Paint::default();
+                                        paint.set_color(sk_col(Color::BLACK.alpha(*shadow_alpha * 0.22)));
+                                        paint.anti_alias = true;
+                                        cpm.fill_path(&cp, &paint, FillRule::Winding, Transform::identity(), None);
+                                    }
+                                }
+                                if let Some(path) = icons::rounded_rect(0.0, 0.0, pw as f32, ph as f32, rad) {
+                                    let body_tf = Transform::from_translate(pf, pf);
+                                    // 2) Wallpaper backdrop (nearest sample — wall is already blurred)
+                                    if let Some(wall) = bg_wall.filter(|_| !*solid) {
+                                        if let Some(mut wtmp) = take_scratch(pw, ph) {
+                                            let paint = PixmapPaint { opacity: 1.0, quality: FilterQuality::Nearest, ..Default::default() };
+                                            let sx = ctx.screen_w / wall.width().max(1) as f32;
+                                            let sy = ctx.screen_h / wall.height().max(1) as f32;
+                                            let wtf = Transform::from_row(sx, 0.0, 0.0, sy, -(sx_px as f32), -(sy_px as f32));
+                                            wtmp.draw_pixmap(0, 0, wall.as_ref(), &paint, wtf, None);
+                                            if let Some(mask) = cached_rounded_mask(pw, ph, rad) {
+                                                apply_mask_inplace(&mut wtmp, &mask);
+                                            }
+                                            cpm.draw_pixmap(pad, pad, wtmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                                            return_scratch(wtmp);
+                                        }
+                                    }
+                                    // 3) Tint vertical gradient fill (top → bottom)
+                                    let mut paint = Paint::default();
+                                    paint.anti_alias = true;
+                                    let gstops = vec![
+                                        GradientStop::new(0.0, sk_col(*tint_top)),
+                                        GradientStop::new(1.0, sk_col(*tint_bot)),
                                     ];
                                     if let Some(shader) = tiny_skia::LinearGradient::new(
                                         Point::from_xy(0.0, 0.0),
                                         Point::from_xy(0.0, ph as f32),
-                                        sheen_stops,
+                                        gstops,
                                         SpreadMode::Pad,
                                         Transform::identity(),
                                     ) {
-                                        let mut sp = Paint::default();
-                                        sp.shader = shader;
-                                        sp.anti_alias = true;
-                                        cpm.fill_path(&path, &sp, FillRule::Winding, body_tf, None);
+                                        paint.shader = shader;
+                                    } else {
+                                        paint.set_color(sk_col(*tint_top));
+                                    }
+                                    cpm.fill_path(&path, &paint, FillRule::Winding, body_tf, None);
+                                    // 4) Luminous specular top glass sheen
+                                    if !*solid {
+                                        let sheen_stops = vec![
+                                            GradientStop::new(0.0, sk_col(Color::WHITE.alpha(0.12))),
+                                            GradientStop::new(0.32, sk_col(Color::WHITE.alpha(0.0))),
+                                        ];
+                                        if let Some(shader) = tiny_skia::LinearGradient::new(
+                                            Point::from_xy(0.0, 0.0),
+                                            Point::from_xy(0.0, ph as f32),
+                                            sheen_stops,
+                                            SpreadMode::Pad,
+                                            Transform::identity(),
+                                        ) {
+                                            let mut sp = Paint::default();
+                                            sp.shader = shader;
+                                            sp.anti_alias = true;
+                                            cpm.fill_path(&path, &sp, FillRule::Winding, body_tf, None);
+                                        }
+                                    }
+                                    // 5) 1px crisp rim border with subtle brighter top edge
+                                    if rim.a > 0.005 {
+                                        if let Some(rp) = icons::rounded_rect(0.5, 0.5, (pw as f32 - 1.0).max(0.0), (ph as f32 - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
+                                            let mut rpaint = Paint::default();
+                                            let rim_stops = vec![
+                                                GradientStop::new(0.0, sk_col(rim.alpha((rim.a * 1.45).min(0.65)))),
+                                                GradientStop::new(0.35, sk_col(*rim)),
+                                                GradientStop::new(1.0, sk_col(rim.alpha(rim.a * 0.8))),
+                                            ];
+                                            if let Some(shader) = tiny_skia::LinearGradient::new(
+                                                Point::from_xy(0.0, 0.0),
+                                                Point::from_xy(0.0, ph as f32),
+                                                rim_stops,
+                                                SpreadMode::Pad,
+                                                Transform::identity(),
+                                            ) {
+                                                rpaint.shader = shader;
+                                            } else {
+                                                rpaint.set_color(sk_col(*rim));
+                                            }
+                                            rpaint.anti_alias = true;
+                                            cpm.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, body_tf, None);
+                                        }
                                     }
                                 }
-                                // 5) 1px crisp rim border
-                                if rim.a > 0.005 {
-                                    if let Some(rp) = icons::rounded_rect(0.5, 0.5, (pw as f32 - 1.0).max(0.0), (ph as f32 - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
-                                        let mut rpaint = Paint::default();
-                                        rpaint.set_color(sk_col(*rim));
-                                        rpaint.anti_alias = true;
-                                        cpm.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, body_tf, None);
-                                    }
-                                }
+                                *cache_slot = Some(GlassCache { key, pad, pm: cpm });
                             }
-                            *cache_slot = Some(GlassCache { key, pad, pm: cpm });
                         }
-                    }
-                    if let Some(cached) = cache_slot.as_ref() {
-                        let unscaled = (tf.sx - 1.0).abs() < 1e-3
-                            && (tf.sy - 1.0).abs() < 1e-3
-                            && tf.kx.abs() < 1e-4
-                            && tf.ky.abs() < 1e-4;
-                        if unscaled {
-                            let paint = PixmapPaint { opacity: op, quality: FilterQuality::Nearest, ..Default::default() };
-                            target.draw_pixmap(
-                                tf.tx.round() as i32 - cached.pad,
-                                tf.ty.round() as i32 - cached.pad,
-                                cached.pm.as_ref(),
-                                &paint,
-                                Transform::identity(),
-                                None,
-                            );
-                        } else {
-                            let paint = PixmapPaint { opacity: op, quality: FilterQuality::Bilinear, ..Default::default() };
-                            target.draw_pixmap(
-                                0,
-                                0,
-                                cached.pm.as_ref(),
-                                &paint,
-                                tf.pre_translate(-(cached.pad as f32), -(cached.pad as f32)),
-                                None,
-                            );
+                        if let Some(cached) = cache_slot.as_ref() {
+                            let unscaled = (tf.sx - 1.0).abs() < 1e-3
+                                && (tf.sy - 1.0).abs() < 1e-3
+                                && tf.kx.abs() < 1e-4
+                                && tf.ky.abs() < 1e-4;
+                            if unscaled {
+                                let paint = PixmapPaint { opacity: op, quality: FilterQuality::Nearest, ..Default::default() };
+                                target.draw_pixmap(
+                                    tf.tx.round() as i32 - cached.pad,
+                                    tf.ty.round() as i32 - cached.pad,
+                                    cached.pm.as_ref(),
+                                    &paint,
+                                    Transform::identity(),
+                                    None,
+                                );
+                            } else {
+                                let paint = PixmapPaint { opacity: op, quality: FilterQuality::Bilinear, ..Default::default() };
+                                target.draw_pixmap(
+                                    0,
+                                    0,
+                                    cached.pm.as_ref(),
+                                    &paint,
+                                    tf.pre_translate(-(cached.pad as f32), -(cached.pad as f32)),
+                                    None,
+                                );
+                            }
                         }
                     }
                 } else {
@@ -1055,12 +1286,14 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
     }
     let kids = n.children.clone();
     let clip = n.clip;
+    let fade_top = n.fade_top;
+    let fade_bottom = n.fade_bottom;
     drop(n);
 
     match clip {
         ClipMode::None => {
             for c in &kids {
-                render_node(c, target, bg_wall, now, tf, op, ctx);
+                render_node(c, target, bg_wall, now, tf, op, ctx, node_animating);
             }
         }
         ClipMode::Inset | ClipMode::Rounded(_) => {
@@ -1071,7 +1304,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
             if w <= 0.5 || h <= 0.5 {
                 return;
             }
-            // Render clipped children into a temporary buffer only when a clip is active.
+            // Render clipped children into a pooled scratch buffer.
             let bx0 = tf.tx.floor().max(0.0) as i32;
             let by0 = tf.ty.floor().max(0.0) as i32;
             let bx1 = (tf.tx + w * tf.sx).ceil().min(target.width() as f32) as i32;
@@ -1081,11 +1314,14 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
             if cw == 0 || ch == 0 {
                 return;
             }
-            let Some(mut tmp) = Pixmap::new(cw, ch) else { return };
+            let Some(mut tmp) = take_scratch(cw, ch) else { return };
             let local_tf = tf.post_translate(-bx0 as f32, -by0 as f32);
             let child_ctx = RenderCtx { ox: ctx.ox + bx0 as f32, oy: ctx.oy + by0 as f32, ..ctx };
             for c in &kids {
-                render_node(c, &mut tmp, bg_wall, now, local_tf, op, child_ctx);
+                render_node(c, &mut tmp, bg_wall, now, local_tf, op, child_ctx, node_animating);
+            }
+            if fade_top > 0.5 || fade_bottom > 0.5 {
+                apply_edge_fade_inplace(&mut tmp, fade_top, fade_bottom);
             }
             if rad > 0.5 || tf.kx.abs() > 1e-4 || tf.ky.abs() > 1e-4 {
                 let simple = (local_tf.sx - 1.0).abs() < 1e-3
@@ -1108,6 +1344,7 @@ fn render_node(v: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: I
                 }
             }
             target.draw_pixmap(bx0, by0, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            return_scratch(tmp);
         }
     }
 }
@@ -1226,5 +1463,55 @@ mod tests {
         eprintln!("8-island bar bounds={bounds:?} cold={cold_ms:.2} ms warm_avg={warm_ms:.2} ms");
         #[cfg(not(debug_assertions))]
         assert!(warm_ms < 5.0, "expected warm avg < 5.0 ms in release, got {warm_ms:.2} ms");
+    }
+
+    #[test]
+    fn delayed_spring_waits_then_springs_smoothly() {
+        let v = Visual::new();
+        let t0 = Instant::now();
+        let delay = Duration::from_millis(60);
+        v.spring_after(Prop::OffsetY, Some(40.0), 0.0, Some(Spring::new(28.0, 0.72)), delay, t0);
+        // Still waiting before delay elapses.
+        tick_tree(&v, t0 + Duration::from_millis(30));
+        assert!(has_active(&v, t0 + Duration::from_millis(30)));
+        assert!((v.get_val(Prop::OffsetY, t0 + Duration::from_millis(30)) - 40.0).abs() < 0.01);
+        // After delay elapses, analytical spring starts moving toward 0.0.
+        tick_tree(&v, t0 + Duration::from_millis(100));
+        assert!(has_active(&v, t0 + Duration::from_millis(100)));
+        let mid = v.get_val(Prop::OffsetY, t0 + Duration::from_millis(140));
+        assert!(mid < 35.0, "expected spring to move from 40.0, got {mid}");
+        // Settles cleanly at target.
+        let end = v.get_val(Prop::OffsetY, t0 + Duration::from_secs(2));
+        assert!(end.abs() < 0.1, "expected settled near 0, got {end}");
+    }
+
+    #[test]
+    fn soft_edge_fade_attenuates_top_and_bottom() {
+        let mut pm = Pixmap::new(10, 40).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        apply_edge_fade_inplace(&mut pm, 10.0, 10.0);
+        let d = pm.data();
+        let alpha_at = |y: usize| d[(y * 10 + 5) * 4 + 3];
+        assert!(alpha_at(0) < 40, "top edge should be faded, got {}", alpha_at(0));
+        assert_eq!(alpha_at(20), 255, "middle should stay opaque");
+        assert!(alpha_at(39) < 40, "bottom edge should be faded, got {}", alpha_at(39));
+    }
+
+    #[test]
+    fn lens_springs_smoothly_when_active() {
+        let gfx = Gfx::new().expect("gfx");
+        let lens = crate::parts::Lens::new(&gfx).expect("lens");
+        lens.follow(100.0).expect("follow");
+        lens.strength(1.0, Duration::from_millis(120)).expect("strength");
+        let t_later = Instant::now() + Duration::from_millis(80);
+        {
+            let s = lens.state.borrow();
+            assert!(s.strength.value(t_later) > 0.4);
+        }
+        lens.follow(300.0).expect("follow2");
+        let now = Instant::now();
+        let s = lens.state.borrow();
+        // Because strength is active, x smoothly springs rather than jumping instantly to 300.
+        assert!(s.x.value(now) < 280.0 || !s.x.settled(now));
     }
 }

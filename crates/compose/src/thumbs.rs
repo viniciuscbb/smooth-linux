@@ -40,7 +40,7 @@ impl Thumbs {
     /// Snapshot a window's pixels for drawing into preview cards or Alt+Tab.
     pub fn capture(&mut self, src: isize, max_w: u32, max_h: u32) -> Option<Rc<Bitmap>> {
         if let Some((b, ts)) = self.cache.get(&src) {
-            if ts.elapsed().as_millis() < 180 {
+            if ts.elapsed().as_millis() < 350 {
                 return Some(b.clone());
             }
         }

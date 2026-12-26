@@ -1,5 +1,5 @@
-//! X11 ARGB32 window management, XShape click-through regions, chunked framebuffer presentation,
-//! Unix domain socket single-instance IPC, and `poll()`-based event loop with self-pipe wakeup.
+//! X11 ARGB32 window management, XShape click-through regions, MIT-SHM zero-copy presentation,
+//! XFixes clipboard selection events, Unix socket IPC, and `poll()`-based event loop.
 use smooth_platform::Result;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -8,8 +8,11 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
+use x11rb::protocol::shm;
+use x11rb::protocol::xfixes::{self, SelectionEventMask};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ColormapAlloc, ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat,
     PropMode, Rectangle, WindowClass,
@@ -109,6 +112,89 @@ fn queue() -> &'static Mutex<VecDeque<Ev>> {
 static WAKE_PIPE: OnceLock<(i32, i32)> = OnceLock::new();
 static XCONN: OnceLock<Mutex<Option<XState>>> = OnceLock::new();
 
+struct ShmSlot {
+    seg: u32,
+    ptr: *mut u8,
+    cap: usize,
+    last_used: Option<Instant>,
+}
+
+unsafe impl Send for ShmSlot {}
+
+impl ShmSlot {
+    fn empty() -> Self {
+        Self { seg: 0, ptr: std::ptr::null_mut(), cap: 0, last_used: None }
+    }
+    fn detach(&mut self, conn: &RustConnection) {
+        if self.seg != 0 {
+            let _ = shm::detach(conn, self.seg);
+            self.seg = 0;
+        }
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::shmdt(self.ptr as *const libc::c_void);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+        self.cap = 0;
+        self.last_used = None;
+    }
+    fn ensure(&mut self, conn: &RustConnection, bytes: usize) -> bool {
+        if self.cap >= bytes && !self.ptr.is_null() && self.seg != 0 {
+            return true;
+        }
+        self.detach(conn);
+        let cap = bytes.next_power_of_two().max(262_144);
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, cap, libc::IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            return false;
+        }
+        let ptr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+        if ptr as isize == -1 {
+            unsafe {
+                libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return false;
+        }
+        let Ok(seg) = conn.generate_id() else {
+            unsafe {
+                libc::shmdt(ptr);
+                libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return false;
+        };
+        let attached = shm::attach(conn, seg, shmid as u32, true)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some();
+        unsafe {
+            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+        }
+        if !attached {
+            unsafe {
+                libc::shmdt(ptr);
+            }
+            return false;
+        }
+        self.seg = seg;
+        self.ptr = ptr as *mut u8;
+        self.cap = cap;
+        self.last_used = None;
+        true
+    }
+}
+
+impl Drop for ShmSlot {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::shmdt(self.ptr as *const libc::c_void);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 struct XState {
     conn: RustConnection,
     screen_num: usize,
@@ -120,6 +206,9 @@ struct XState {
     keysyms: Vec<u32>,
     min_kc: u8,
     kpk: usize,
+    has_shm: bool,
+    shm_slots: [ShmSlot; 2],
+    shm_idx: usize,
 }
 
 fn wake_pipe() -> (i32, i32) {
@@ -186,6 +275,17 @@ fn xstate() -> &'static Mutex<Option<XState>> {
             .and_then(|c| c.reply().ok())
             .map(|r| (r.keysyms, r.keysyms_per_keycode as usize))
             .unwrap_or_default();
+        let has_shm = shm::query_version(&conn).ok().and_then(|c| c.reply().ok()).is_some();
+        if xfixes::query_version(&conn, 5, 0).ok().and_then(|c| c.reply().ok()).is_some() {
+            if let Ok(Ok(clip)) = conn.intern_atom(false, b"CLIPBOARD").map(|c| c.reply()) {
+                let _ = xfixes::select_selection_input(
+                    &conn,
+                    root,
+                    clip.atom,
+                    SelectionEventMask::SET_SELECTION_OWNER,
+                );
+            }
+        }
         let _ = conn.flush();
         Mutex::new(Some(XState {
             conn,
@@ -198,6 +298,9 @@ fn xstate() -> &'static Mutex<Option<XState>> {
             keysyms,
             min_kc,
             kpk,
+            has_shm,
+            shm_slots: [ShmSlot::empty(), ShmSlot::empty()],
+            shm_idx: 0,
         }))
     })
 }
@@ -321,7 +424,8 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
     Ok((wid as isize, wid as isize))
 }
 
-/// Blit premultiplied BGRA framebuffer pixels onto a sub-rectangle `(x, y, w, h)` of an X11 32-bit window in safe chunks.
+/// Blit premultiplied BGRA framebuffer pixels onto a sub-rectangle `(x, y, w, h)` of an X11 32-bit window.
+/// Uses zero-copy MIT-SHM when supported by the X server, falling back transparently to chunked `PutImage`.
 pub fn present_rect(win: isize, x: i32, y: i32, w: u32, h: u32, bgra: &[u8]) {
     if win == 0 || w == 0 || h == 0 || bgra.len() < (w * h * 4) as usize {
         return;
@@ -330,6 +434,45 @@ pub fn present_rect(win: isize, x: i32, y: i32, w: u32, h: u32, bgra: &[u8]) {
     let Some(xs) = guard.as_mut() else { return };
     let wid = win as u32;
     let Some(&gc) = xs.gc_map.get(&wid) else { return };
+    if xs.has_shm {
+        let bytes = (w as usize) * (h as usize) * 4;
+        let idx = xs.shm_idx;
+        xs.shm_idx ^= 1;
+        let slot = &mut xs.shm_slots[idx];
+        if slot.ensure(&xs.conn, bytes) {
+            if slot.last_used.is_some_and(|t| t.elapsed() < Duration::from_millis(8)) {
+                let _ = xs.conn.sync();
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(bgra.as_ptr(), slot.ptr, bytes);
+            }
+            if shm::put_image(
+                &xs.conn,
+                wid,
+                gc,
+                w as u16,
+                h as u16,
+                0,
+                0,
+                w as u16,
+                h as u16,
+                x as i16,
+                y as i16,
+                xs.depth32,
+                u8::from(ImageFormat::Z_PIXMAP),
+                false,
+                slot.seg,
+                0,
+            )
+            .is_ok()
+            {
+                slot.last_used = Some(Instant::now());
+                let _ = xs.conn.flush();
+                return;
+            }
+        }
+        xs.has_shm = false;
+    }
     let row_bytes = (w * 4) as usize;
     // Keep each PutImage well below the X11 max request size (~256 KB safe chunk).
     let max_rows = (200_000 / row_bytes.max(1)).max(1) as u32;
@@ -556,6 +699,7 @@ pub fn pump_x11() {
             }
             x11rb::protocol::Event::FocusIn(f) => push(Ev::Active(f.event as isize, true)),
             x11rb::protocol::Event::FocusOut(f) => push(Ev::Active(f.event as isize, false)),
+            x11rb::protocol::Event::XfixesSelectionNotify(_) => push(Ev::Clipboard),
             _ => {}
         }
     }

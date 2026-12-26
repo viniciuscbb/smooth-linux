@@ -151,12 +151,12 @@ pub fn is_picture(path: &str) -> bool {
     matches!(end.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif" | "ico"))
 }
 
-/// Did a picture on the clipboard come from a program that takes screenshots? Windows does some of it
-/// through helpers; for those `keys` counts, the seconds since the keys for a screenshot were pressed.
+/// Did a picture on the clipboard come from a program that takes screenshots? Desktops often do it
+/// through shell helpers; for those `keys` counts the seconds since screenshot keys were pressed.
 pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
     let p = program.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
     let p = p.strip_suffix(".exe").unwrap_or(&p);
-    const TAKERS: [&str; 16] = [
+    const TAKERS: &[&str] = &[
         "snippingtool",
         "screenclippinghost",
         "screensketch",
@@ -173,8 +173,32 @@ pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
         "monosnap",
         "fscapture",
         "winsnap",
+        "gnome-screenshot",
+        "spectacle",
+        "xfce4-screenshooter",
+        "mate-screenshot",
+        "deepin-screenshot",
+        "gradia",
+        "scrot",
+        "maim",
+        "grim",
+        "shutter",
+        "kazam",
     ];
-    const HELPERS: [&str; 7] = ["", "explorer", "csrss", "svchost", "dllhost", "shellexperiencehost", "applicationframehost"];
+    const HELPERS: &[&str] = &[
+        "",
+        "explorer",
+        "csrss",
+        "svchost",
+        "dllhost",
+        "shellexperiencehost",
+        "applicationframehost",
+        "gnome-shell",
+        "gsd-media-keys",
+        "xdg-desktop-portal",
+        "xdg-desktop-portal-gnome",
+        "xclip",
+    ];
     TAKERS.iter().any(|t| p.starts_with(t)) || HELPERS.contains(&p) && keys.is_some_and(|s| s <= 60)
 }
 
@@ -372,6 +396,11 @@ mod tests {
             ("", None, false),
             // Someone pressed the keys, gave up, and copied a picture from a page.
             ("msedge.exe", Some(5), false),
+            ("/usr/bin/gnome-screenshot", None, true),
+            ("/usr/bin/flameshot", None, true),
+            ("/usr/bin/gnome-shell", Some(3), true),
+            ("/usr/bin/gnome-shell", None, false),
+            ("/usr/bin/firefox", Some(3), false),
         ] {
             assert_eq!(is_shot(program, keys), is, "{program}");
         }

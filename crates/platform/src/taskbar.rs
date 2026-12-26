@@ -102,6 +102,7 @@ pub fn give_back(_time: Duration) {
 }
 
 pub fn restore() {
+    crate::keys::restore_gnome_keys();
     let Ok(text) = std::fs::read_to_string(note()) else { return };
     for uuid in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
         ext_cmd("enable", uuid);

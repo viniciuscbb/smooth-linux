@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, media, net, notify, power, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -109,12 +109,12 @@ impl App {
                 pids.dedup();
                 let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
                 if failed > 0 {
-                    self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
+                    self.say(tr("The system did not allow it"), &self.st.app_name(&id));
                 }
             }
             Act::EndProcess(pid) => {
                 if !wins::end_task(pid) {
-                    self.say(tr("Windows did not allow it"), "");
+                    self.say(tr("The system did not allow it"), "");
                 }
             }
             Act::Window(h) => {
@@ -389,18 +389,13 @@ impl App {
                 crate::pick::colour(&self.link);
             }
             Act::Quit => self.quit(),
-            Act::RestartExplorer => util::thread("explorer", || {
-                let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
-                pids.dedup();
-                for p in pids {
-                    wins::end(p);
-                }
-                // Windows usually starts it again by itself.
-                std::thread::sleep(Duration::from_secs(3));
-                if taskbar::explorer_bars().is_empty() {
-                    util::run("explorer.exe", "", false);
-                }
-            }),
+            Act::RestartExplorer => {
+                self.st.icons.borrow_mut().clear();
+                self.reload_apps();
+                self.wallpaper();
+                self.windows();
+                self.dirty = topic::ALL;
+            }
         }
     }
 

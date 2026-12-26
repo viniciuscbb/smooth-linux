@@ -46,7 +46,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    smooth_core::i18n::set_polish(util::system_look().polish);
+    smooth_core::i18n::set_lang(match util::system_lang() {
+        "pt" => smooth_core::i18n::ActiveLang::Pt,
+        "pl" => smooth_core::i18n::ActiveLang::Pl,
+        _ => smooth_core::i18n::ActiveLang::En,
+    });
     match first {
         "" | "--try" => run(first == "--try"),
         "--render" => {

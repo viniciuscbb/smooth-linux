@@ -1081,10 +1081,16 @@ impl App {
     /// Everything about how it looks: language, colours, motion.
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
-        smooth_core::i18n::set_polish(match cfg.general.language {
-            Lang::Auto => sys.polish,
-            Lang::En => false,
-            Lang::Pl => true,
+        smooth_core::i18n::set_lang(match cfg.general.language {
+            Lang::Auto => match util::system_lang() {
+                "pt" => smooth_core::i18n::ActiveLang::Pt,
+                "pl" => smooth_core::i18n::ActiveLang::Pl,
+                _ if sys.polish => smooth_core::i18n::ActiveLang::Pl,
+                _ => smooth_core::i18n::ActiveLang::En,
+            },
+            Lang::En => smooth_core::i18n::ActiveLang::En,
+            Lang::Pt => smooth_core::i18n::ActiveLang::Pt,
+            Lang::Pl => smooth_core::i18n::ActiveLang::Pl,
         });
         let dark = match cfg.look.theme {
             Theme::Dark => true,
@@ -1092,7 +1098,7 @@ impl App {
             Theme::Auto => sys.dark,
         };
         let accent = match cfg.look.accent.as_str() {
-            "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
+            "windows" | "system" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
             c => Color::parse(c),
         };
         let accent = accent.unwrap_or(self.st.accent);
@@ -1205,6 +1211,7 @@ impl App {
         keys::CLIPS.store(on && clips, Relaxed);
         if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips) {
             keys::start(self.link.post(Msg::Key));
+            keys::sync();
         } else {
             keys::stop();
         }
@@ -1231,6 +1238,10 @@ impl App {
         }
     }
 
+    pub fn reload_apps(&mut self) {
+        self.apps_at = None;
+        self.refresh_apps();
+    }
     pub fn refresh_apps(&mut self) {
         if self.apps_at.is_none_or(|t| t.elapsed().as_secs() > 600) {
             self.apps_at = Some(Instant::now());
@@ -1302,7 +1313,7 @@ impl App {
         }
         let tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
         for id in owner.values() {
-            if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
+            if (id.starts_with('/') || id.contains(":\\")) && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
                 st.names.insert(id.clone(), util::file_stem(id));
                 jobs::describe(&self.link, id.clone());
             }
@@ -1338,7 +1349,7 @@ impl App {
         }
         let game = self.st.cfg.games.step_aside && !covered.is_empty() && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
+            let known = exe.contains("/steamapps/common/") || exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
             wins::fullscreen(front).is_some() && known || wins::game_running()
         };
         if game != self.game {
@@ -1925,9 +1936,12 @@ impl App {
 
     fn timer_done(&mut self) {
         let Some(t) = self.st.timer.take() else { return };
-        unsafe {
-            // timer done
-        }
+        let _ = std::process::Command::new("canberra-gtk-play")
+            .args(["-i", "complete"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
         let len = smooth_core::date::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
         self.dirty |= topic::TIMER;

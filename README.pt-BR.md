@@ -37,16 +37,16 @@
 ## Funcionalidades
 
 - **Barra flutuante em ilhas de vidro:** apps, status/relógio/clima, memória, CPU, disco, rede, limites de IA, atividade do GitHub, tempo de tela e papel de parede. Arraste ilhas e apps para reorganizar, zoom estilo dock ao passar o mouse e miniaturas ao vivo das janelas (XComposite).
-- **Compositor em Rust puro com cache:** scene graph com `tiny-skia` + `cosmic-text`, molas analíticas do `smooth-motion`, atualização apenas da área alterada (*dirty-rect*) no X11, cache de vidro/sombra gaussiana por ilha e limite de 60 FPS (~**1,15 ms** por frame em média no build release para uma barra de 8 ilhas).
-- **Pílula central dinâmica:** mostra música tocando (MPRIS2) com onda sonora animada, timer, próximo evento, notificações, volume, indicador de microfone/câmera em uso e códigos de login (2FA). Clique nela para abrir o **Painel Inicial**.
+- **Compositor em Rust puro com MIT-SHM e vidro de estúdio:** scene graph com `tiny-skia` + `cosmic-text`, molas analíticas interrompíveis e com atraso do `smooth-motion`, lente de ampliação dos ícones com mola suave, fade suave nas bordas de rolagem, papel de parede saturado com sombras duplas gaussianas em repouso, transferência zero-copy via **MIT-SHM** no X11, *dirty-rect* e 60 FPS fluidos.
+- **Pílula central dinâmica:** mostra música tocando (MPRIS2 com capas locais e `https://` em cache e barra de progresso com `SetPosition` exato) com onda sonora animada, timer, próximo evento, notificações, volume, indicador de microfone/câmera, códigos de login (2FA) e prévia instantânea de capturas de tela (`Print` + XFixes). Clique nela para abrir o **Painel Inicial**.
 - **Painel inicial:** player de música com seek, timer/modo foco, *stash* (área de transferência e arquivos arrastáveis), lista de tarefas, notificações e calendário.
-- **Menu Iniciar e Busca (`Super`):** apps `.desktop`, Flatpaks, jogos Steam, arquivos recentes, calculadora, atalhos web (`timer 10`, `yt lo-fi`, `gh rust`) e menu de contexto (botão direito) para fixar/abrir/mostrar pasta/desinstalar.
-- **Histórico da área de transferência (`Super`+`V`):** textos, links, cores, arquivos e miniaturas de imagens via `xclip`.
-- **Alternador Alt+Tab:** seleção visual de janelas com miniaturas, filtro e atalho para fechar.
-- **Configurações rápidas (`Super`+`A`):** Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), saída de áudio e volume por app (`wpctl` / `pw-dump`), brilho (`xrandr`), modo de energia (`powerprofilesctl`), bandeja do sistema (StatusNotifierItem) e ações de sessão.
+- **Menu Iniciar e Busca (`Super` / `Super+S`):** apps `.desktop`, Flatpaks, jogos Steam, arquivos recentes, calculadora, atalhos web (`timer 10` / `temporizador 10`, `yt lo-fi`, `gh rust`), páginas nativas de configurações do sistema (`gnome-control-center`, `zorin-appearance`, `gnome-system-monitor`, `baobab`, `update-manager`) e menu de contexto (botão direito) para fixar/abrir/mostrar pasta/desinstalar.
+- **Histórico da área de transferência (`Super`+`V`):** monitoramento instantâneo por eventos (XFixes, 0% de CPU em repouso) para textos, links, cores, arquivos e miniaturas de imagens via `xclip`, ignorando gerenciadores de senhas automaticamente.
+- **Alternador Alt+Tab:** seleção visual de janelas com miniaturas, filtro por digitação, setas, `Del` para fechar e troca imediata ao soltar `Alt`.
+- **Configurações rápidas (`Super`+`A` / `Super+B`):** Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), saída de áudio e mixer real de volume/mudo por aplicativo via PipeWire (`wpctl` / `pw-dump`), brilho (`xrandr`), alternância direta da Luz Noturna, seletor de cores com cursor em cruz e cancelamento com `Esc`, modo de energia (`powerprofilesctl`), bandeja do sistema (StatusNotifierItem com decodificação de `IconPixmap`) e ações de sessão.
 - **Matching nativo de janelas e ícones no Linux:** inspirado no [PeppoDev/icon-matcher](https://github.com/PeppoDev/icon-matcher), casa janelas X11 com arquivos `.desktop` em 3 níveis (determinístico por `StartupWMClass`/`X-Flatpak`/Steam → executável/AppImage/`env` → heurística por pontuação), lê os layouts `tema/tamanho/categoria` e `tema/categoria/tamanho` (WhiteSur/Papirus), decodifica ícones de AppImage sem extensão e faz fallback direto via `_NET_WM_ICON` da janela X11.
-- **Substituição segura da dock:** quando iniciado sem `--try`, desativa `zorin-dash@zorinos.com`, `zorin-taskbar@zorinos.com`, `dash-to-dock`, `ubuntu-dock`, `dash-to-panel` e `dock-from-dash` usando `gnome-extensions list --enabled` (independente do idioma do sistema, com fallback para `gsettings`). Um processo vigia separado (`--guard` / `--watch`) restaura automaticamente sua dock se o Smooth fechar ou travar.
-- **Tema automático do sistema:** lê tema claro/escuro, cor de destaque, formato de relógio, animações e papel de parede do GNOME/Zorin.
+- **Substituição segura da dock e atalhos:** desativa `zorin-dash@zorinos.com`, `zorin-taskbar@zorinos.com`, `dash-to-dock`, `ubuntu-dock`, `dash-to-panel` e `dock-from-dash`, e salva backup atômico dos atalhos conflitantes do GNOME em `~/.local/share/smooth/keys.json`. Um processo vigia (`--guard` / `--watch`) e `--restore` devolvem automaticamente tanto a dock quanto os atalhos originais ao sair ou em caso de falha.
+- **Interface nativa em Português (Brasil) e tema automático:** detecta automaticamente **Português (Brasil)**, **English** e **Polski**, além do tema claro/escuro, cor de destaque, formato de relógio, animações e papel de parede do GNOME/Zorin.
 
 ---
 
@@ -165,11 +165,14 @@ gnome-extensions enable zorin-taskbar@zorinos.com
 
 | Atalho | Ação |
 |---|---|
-| <kbd>Super</kbd> | Abrir Iniciar e Busca |
+| <kbd>Super</kbd> / <kbd>Super</kbd>+<kbd>S</kbd> | Abrir Iniciar e Busca |
 | <kbd>Super</kbd>+<kbd>1</kbd>…<kbd>9</kbd> | Focar/abrir app da barra (+<kbd>Shift</kbd> para nova janela) |
 | <kbd>Super</kbd>+<kbd>A</kbd> | Abrir Configurações Rápidas |
+| <kbd>Super</kbd>+<kbd>B</kbd> | Focar ícones da bandeja nas Configurações Rápidas |
 | <kbd>Super</kbd>+<kbd>V</kbd> | Abrir Histórico da Área de Transferência |
-| <kbd>Alt</kbd>+<kbd>Tab</kbd> | Abrir alternador de janelas |
+| <kbd>Alt</kbd>+<kbd>Tab</kbd> | Abrir alternador de janelas (digite para filtrar, <kbd>Del</kbd> fecha) |
+| Teclas de volume | Mostrar HUD de volume na pílula central |
+| <kbd>Print</kbd> | Captura de tela aparece direto na pílula central |
 | Clique do meio no app | Nova janela (ou fechar app, se ativado nas Configurações) |
 | Botão direito na barra / ícone | Menu de contexto |
 

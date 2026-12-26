@@ -212,7 +212,7 @@ impl App {
             }
             self.after(Tick::Windows, 200);
         } else {
-            self.say(tr("This window stays where it is"), tr("It runs as administrator, so Windows does not let others move it."));
+            self.say(tr("This window stays where it is"), tr("It runs with elevated privileges, so the system does not let others move it."));
         }
     }
 
@@ -1033,6 +1033,7 @@ impl App {
     pub fn end_switch(&mut self) {
         self.cancel(Tick::Switcher);
         keys::SWITCHING.store(false, Relaxed);
+        keys::sync();
         self.st.switch.clear();
         self.switch_all.clear();
         if self.panel() == Some(&What::Switcher) {

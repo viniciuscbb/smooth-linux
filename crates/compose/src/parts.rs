@@ -210,27 +210,24 @@ impl Lens {
         Ok(())
     }
     pub fn follow(&self, x: f32) -> crate::Result<()> {
-        self.state.borrow_mut().x = x;
+        let now = Instant::now();
+        let mut s = self.state.borrow_mut();
+        if s.strength.value(now) < 0.02 && s.strength.target() < 0.02 {
+            s.x.set(x);
+        } else {
+            s.x.go(now, x, Some(Spring::new(44.0, 1.0)));
+        }
         Ok(())
     }
     pub fn strength(&self, k: f32, time: Duration) -> crate::Result<()> {
+        let now = Instant::now();
         let mut s = self.state.borrow_mut();
         if time.is_zero() {
-            s.strength = k;
-            s.anim = None;
+            s.strength.set(k);
             return Ok(());
         }
-        let from = s.strength;
-        s.anim = Some(KeyframeAnim {
-            prop: Prop::Opacity,
-            start: Instant::now(),
-            delay: Duration::ZERO,
-            duration: time,
-            keys: vec![(0.0, from), (1.0, k)],
-            ease_out: true,
-            repeat: false,
-            auto_reverse: false,
-        });
+        let omega = (4.5 / time.as_secs_f32()).clamp(18.0, 48.0);
+        s.strength.go(now, k, Some(Spring::new(omega, 1.0)));
         Ok(())
     }
 }
