@@ -903,7 +903,16 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => self.tray_foreground(false),
+            Msg::Windows(wins::Change::Foreground) => {
+                self.activated();
+                self.tray_foreground(false);
+                for s in &self.screens {
+                    if !self.covered.contains(&s.m.id) && !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                        s.raise();
+                    }
+                }
+                self.after(Tick::Look, 60);
+            }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Taskbar) => {
                 if !self.run.trial {

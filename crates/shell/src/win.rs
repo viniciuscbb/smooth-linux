@@ -378,6 +378,7 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         .event_mask(
             EventMask::EXPOSURE
                 | EventMask::POINTER_MOTION
+                | EventMask::ENTER_WINDOW
                 | EventMask::LEAVE_WINDOW
                 | EventMask::BUTTON_PRESS
                 | EventMask::BUTTON_RELEASE
@@ -652,6 +653,10 @@ pub fn pump_x11() {
             x11rb::protocol::Event::MotionNotify(m) => {
                 MODS.set(m.state.bits());
                 push(Ev::Move(m.event as isize, m.event_x as i32, m.event_y as i32));
+            }
+            x11rb::protocol::Event::EnterNotify(e) => {
+                MODS.set(e.state.bits());
+                push(Ev::Move(e.event as isize, e.event_x as i32, e.event_y as i32));
             }
             x11rb::protocol::Event::LeaveNotify(l) => {
                 push(Ev::Leave(l.event as isize));

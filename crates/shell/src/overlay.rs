@@ -524,8 +524,8 @@ impl Overlay {
         let k = self.scale;
         let mut v: Vec<_> = vec![];
         if self.side != Side::Here && !self.kept_off {
-            // A thread at the edge brings the bar back.
-            let strip = (2.0 * k).round().max(2.0) as i32;
+            // A thin strip along the screen edge brings the bar back cleanly on hover.
+            let strip = (3.0 * k).round().max(3.0) as i32;
             let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
             v.push((0, y, self.m.w, y + strip, 0));
         }
@@ -693,6 +693,7 @@ impl Overlay {
             self.wake();
         }
         self.mask(st);
+        self.needs_present = true;
     }
     fn wake(&mut self) {
         self.hide_at = None;
@@ -704,6 +705,14 @@ impl Overlay {
     pub fn keep_off(&mut self, st: &State, on: bool) {
         if std::mem::replace(&mut self.kept_off, on) != on {
             self.mask(st);
+            if self.side == Side::Gone && self.hide_at.is_none() {
+                if on {
+                    win::visible(self.show, false);
+                } else if self.show == self.input {
+                    win::visible(self.show, true);
+                    win::raise(self.input);
+                }
+            }
         }
     }
     /// The pointer touches the edge where the bar is hidden: answer at once.
@@ -717,6 +726,7 @@ impl Overlay {
             self.hide_at = Some(Instant::now() + time);
         }
         let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
+        self.needs_present = true;
     }
     /// An island rises to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
@@ -835,7 +845,13 @@ impl Overlay {
         soon(self.fading_drags.iter().map(|f| f.1).min());
         if self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
-            win::visible(self.show, false);
+            // On Linux `show` and `input` share one X11 window: keep it mapped (empty & click-through
+            // except for the thin edge strip) unless hidden for fullscreen, so touching the edge reveals the bar.
+            if self.show != self.input || self.kept_off {
+                win::visible(self.show, false);
+            } else {
+                self.needs_present = true;
+            }
         }
         soon(self.hide_at);
         next
@@ -860,7 +876,7 @@ impl Overlay {
         if self.m.w <= 0 || self.m.h <= 0 {
             return;
         }
-        if self.side == Side::Gone {
+        if self.side == Side::Gone && self.hide_at.is_none() {
             if let Some((ox, oy, ow, oh)) = self.prev_bounds.take() {
                 let zeros = vec![0u8; (ow * oh * 4) as usize];
                 win::present_rect(self.show, ox, oy, ow, oh, &zeros);
