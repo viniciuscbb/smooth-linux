@@ -224,9 +224,49 @@ struct XState {
     keysyms: Vec<u32>,
     min_kc: u8,
     kpk: usize,
+    numlock_mask: u16,
+    altgr_mask: u16,
+    dead: Option<u32>,
     has_shm: bool,
     shm_slots: [ShmSlot; 2],
     shm_idx: usize,
+}
+
+fn load_keymap(conn: &RustConnection) -> (Vec<u32>, u8, usize, u16, u16) {
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let (keysyms, kpk) = conn
+        .get_keyboard_mapping(min_kc, max_kc - min_kc + 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| (r.keysyms, r.keysyms_per_keycode as usize))
+        .unwrap_or_default();
+    let mut numlock_mask = xproto::KeyButMask::MOD2.bits();
+    let mut altgr_mask = xproto::KeyButMask::MOD5.bits();
+    if kpk > 0 {
+        if let Ok(Ok(mm)) = conn.get_modifier_mapping().map(|c| c.reply()) {
+            let kpm = mm.keycodes_per_modifier() as usize;
+            if kpm > 0 {
+                for mod_idx in 0..8usize {
+                    let mask = 1u16 << mod_idx;
+                    for &kc in &mm.keycodes[mod_idx * kpm..(mod_idx + 1) * kpm] {
+                        if kc == 0 || kc < min_kc {
+                            continue;
+                        }
+                        let base = (kc - min_kc) as usize * kpk;
+                        let slice = &keysyms[base..(base + kpk).min(keysyms.len())];
+                        if slice.contains(&0xff7f) {
+                            numlock_mask = mask;
+                        }
+                        if slice.contains(&0xfe03) || slice.contains(&0xff7e) {
+                            altgr_mask = mask;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (keysyms, min_kc, kpk, numlock_mask, altgr_mask)
 }
 
 fn wake_pipe() -> (i32, i32) {
@@ -285,14 +325,7 @@ fn xstate() -> &'static Mutex<Option<XState>> {
         if depth32 == 32 && colormap32 != 0 {
             let _ = conn.create_colormap(ColormapAlloc::NONE, colormap32, root, visual32);
         }
-        let min_kc = conn.setup().min_keycode;
-        let max_kc = conn.setup().max_keycode;
-        let (keysyms, kpk) = conn
-            .get_keyboard_mapping(min_kc, max_kc - min_kc + 1)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| (r.keysyms, r.keysyms_per_keycode as usize))
-            .unwrap_or_default();
+        let (keysyms, min_kc, kpk, numlock_mask, altgr_mask) = load_keymap(&conn);
         let has_shm = shm::query_version(&conn).ok().and_then(|c| c.reply().ok()).is_some();
         if xfixes::query_version(&conn, 5, 0).ok().and_then(|c| c.reply().ok()).is_some() {
             if let Ok(Ok(clip)) = conn.intern_atom(false, b"CLIPBOARD").map(|c| c.reply()) {
@@ -316,6 +349,9 @@ fn xstate() -> &'static Mutex<Option<XState>> {
             keysyms,
             min_kc,
             kpk,
+            numlock_mask,
+            altgr_mask,
+            dead: None,
             has_shm,
             shm_slots: [ShmSlot::empty(), ShmSlot::empty()],
             shm_idx: 0,
@@ -632,27 +668,128 @@ pub fn call(c: Call) -> Option<u32> {
     String::from_utf8_lossy(&buf[..n]).trim().parse().ok()
 }
 
+fn is_keypad_sym(sym: u32) -> bool {
+    (0xff80..=0xffbd).contains(&sym)
+}
+
+fn is_keypad_digit_or_decimal(sym: u32) -> bool {
+    (0xffb0..=0xffb9).contains(&sym) || sym == 0xffae || sym == 0xffac
+}
+
+fn resolve_keysym(keysyms: &[u32], min_kc: u8, kpk: usize, detail: u8, state_bits: u16, numlock_mask: u16, altgr_mask: u16) -> u32 {
+    if kpk == 0 || detail < min_kc {
+        return 0;
+    }
+    let base = (detail - min_kc) as usize * kpk;
+    let sym_at = |col: usize| -> u32 {
+        if col < kpk { keysyms.get(base + col).copied().unwrap_or(0) } else { 0 }
+    };
+    let s0 = sym_at(0);
+    let s1 = sym_at(1);
+    let shift = state_bits & xproto::KeyButMask::SHIFT.bits() != 0;
+    let lock = state_bits & xproto::KeyButMask::LOCK.bits() != 0;
+
+    if is_keypad_sym(s0) || is_keypad_sym(s1) {
+        if is_keypad_digit_or_decimal(s1) {
+            let numlock = state_bits & numlock_mask != 0;
+            let level = usize::from(numlock ^ shift);
+            let sym = sym_at(level);
+            return if sym != 0 { sym } else { s0 };
+        }
+        return if s0 != 0 { s0 } else { s1 };
+    }
+
+    let altgr = state_bits & altgr_mask != 0;
+    let mut sym = if altgr && kpk >= 4 && (sym_at(2) != 0 || sym_at(3) != 0) {
+        let s = sym_at(2 + usize::from(shift));
+        if s != 0 { s } else { sym_at(2) }
+    } else {
+        let s = sym_at(usize::from(shift));
+        if s != 0 { s } else { s0 }
+    };
+
+    if lock {
+        if (0x0061..=0x007a).contains(&sym) || (0x00e0..=0x00f6).contains(&sym) || (0x00f8..=0x00fe).contains(&sym) {
+            sym -= 32;
+        } else if shift && ((0x0041..=0x005a).contains(&sym) || (0x00c0..=0x00d6).contains(&sym) || (0x00d8..=0x00de).contains(&sym)) {
+            sym += 32;
+        }
+    }
+    sym
+}
+
 fn keysym_to_vk(sym: u32) -> Option<u16> {
     match sym {
         0xff1b => Some(vk::VK_ESCAPE.0),
         0xff0d | 0xff8d => Some(vk::VK_RETURN.0),
         0xff08 => Some(vk::VK_BACK.0),
-        0xff09 | 0xfe20 => Some(vk::VK_TAB.0),
-        0x0020 => Some(vk::VK_SPACE.0),
-        0xff51 => Some(vk::VK_LEFT.0),
-        0xff52 => Some(vk::VK_UP.0),
-        0xff53 => Some(vk::VK_RIGHT.0),
-        0xff54 => Some(vk::VK_DOWN.0),
-        0xff50 => Some(vk::VK_HOME.0),
-        0xff57 => Some(vk::VK_END.0),
-        0xff55 => Some(vk::VK_PRIOR.0),
-        0xff56 => Some(vk::VK_NEXT.0),
-        0xff63 => Some(vk::VK_INSERT.0),
-        0xffff => Some(vk::VK_DELETE.0),
+        0xff09 | 0xfe20 | 0xff89 => Some(vk::VK_TAB.0),
+        0x0020 | 0xff80 => Some(vk::VK_SPACE.0),
+        0xff51 | 0xff96 => Some(vk::VK_LEFT.0),
+        0xff52 | 0xff97 => Some(vk::VK_UP.0),
+        0xff53 | 0xff98 => Some(vk::VK_RIGHT.0),
+        0xff54 | 0xff99 => Some(vk::VK_DOWN.0),
+        0xff50 | 0xff95 => Some(vk::VK_HOME.0),
+        0xff57 | 0xff9c => Some(vk::VK_END.0),
+        0xff55 | 0xff9a => Some(vk::VK_PRIOR.0),
+        0xff56 | 0xff9b => Some(vk::VK_NEXT.0),
+        0xff63 | 0xff9e => Some(vk::VK_INSERT.0),
+        0xffff | 0xff9f => Some(vk::VK_DELETE.0),
         0xffc7 => Some(vk::VK_F10.0),
         0x0030..=0x0039 => Some(sym as u16),
+        0xffb0..=0xffb9 => Some((b'0' as u16) + (sym - 0xffb0) as u16),
         0x0061..=0x007a => Some((sym - 32) as u16),
         0x0041..=0x005a => Some(sym as u16),
+        _ => None,
+    }
+}
+
+fn keysym_to_char(sym: u32) -> Option<char> {
+    match sym {
+        0x0020..=0x007e | 0x00a0..=0x00ff => char::from_u32(sym),
+        0x0100_0000..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
+        0xff80 => Some(' '),
+        0xffaa => Some('*'),
+        0xffab => Some('+'),
+        0xffac => Some(','),
+        0xffad => Some('-'),
+        0xffae => Some('.'),
+        0xffaf => Some('/'),
+        0xffb0..=0xffb9 => char::from_u32('0' as u32 + (sym - 0xffb0)),
+        0xffbd => Some('='),
+        0x20ac => Some('€'),
+        _ => None,
+    }
+}
+
+fn dead_spacing_char(dead: u32) -> Option<char> {
+    match dead {
+        0xfe50 => Some('`'),
+        0xfe51 => Some('\''),
+        0xfe52 => Some('^'),
+        0xfe53 => Some('~'),
+        0xfe57 => Some('¨'),
+        0xfe5b => Some('¸'),
+        _ => None,
+    }
+}
+
+fn compose_dead(dead: u32, ch: char) -> Option<char> {
+    if ch == ' ' {
+        return dead_spacing_char(dead);
+    }
+    match (dead, ch) {
+        (0xfe50, 'a') => Some('à'), (0xfe50, 'e') => Some('è'), (0xfe50, 'i') => Some('ì'), (0xfe50, 'o') => Some('ò'), (0xfe50, 'u') => Some('ù'),
+        (0xfe50, 'A') => Some('À'), (0xfe50, 'E') => Some('È'), (0xfe50, 'I') => Some('Ì'), (0xfe50, 'O') => Some('Ò'), (0xfe50, 'U') => Some('Ù'),
+        (0xfe51, 'a') => Some('á'), (0xfe51, 'e') => Some('é'), (0xfe51, 'i') => Some('í'), (0xfe51, 'o') => Some('ó'), (0xfe51, 'u') => Some('ú'), (0xfe51, 'c') => Some('ç'), (0xfe51, 'y') => Some('ý'),
+        (0xfe51, 'A') => Some('Á'), (0xfe51, 'E') => Some('É'), (0xfe51, 'I') => Some('Í'), (0xfe51, 'O') => Some('Ó'), (0xfe51, 'U') => Some('Ú'), (0xfe51, 'C') => Some('Ç'), (0xfe51, 'Y') => Some('Ý'),
+        (0xfe52, 'a') => Some('â'), (0xfe52, 'e') => Some('ê'), (0xfe52, 'i') => Some('î'), (0xfe52, 'o') => Some('ô'), (0xfe52, 'u') => Some('û'),
+        (0xfe52, 'A') => Some('Â'), (0xfe52, 'E') => Some('Ê'), (0xfe52, 'I') => Some('Î'), (0xfe52, 'O') => Some('Ô'), (0xfe52, 'U') => Some('Û'),
+        (0xfe53, 'a') => Some('ã'), (0xfe53, 'n') => Some('ñ'), (0xfe53, 'o') => Some('õ'),
+        (0xfe53, 'A') => Some('Ã'), (0xfe53, 'N') => Some('Ñ'), (0xfe53, 'O') => Some('Õ'),
+        (0xfe57, 'a') => Some('ä'), (0xfe57, 'e') => Some('ë'), (0xfe57, 'i') => Some('ï'), (0xfe57, 'o') => Some('ö'), (0xfe57, 'u') => Some('ü'), (0xfe57, 'y') => Some('ÿ'),
+        (0xfe57, 'A') => Some('Ä'), (0xfe57, 'E') => Some('Ë'), (0xfe57, 'I') => Some('Ï'), (0xfe57, 'O') => Some('Ö'), (0xfe57, 'U') => Some('Ü'),
+        (0xfe5b, 'c') => Some('ç'), (0xfe5b, 'C') => Some('Ç'),
         _ => None,
     }
 }
@@ -711,27 +848,61 @@ pub fn pump_x11() {
             }
             x11rb::protocol::Event::KeyPress(k) => {
                 MODS.set(k.state.bits());
-                if xs.kpk > 0 && k.detail >= xs.min_kc {
-                    let shift = k.state.contains(xproto::KeyButMask::SHIFT);
-                    let idx = (k.detail - xs.min_kc) as usize * xs.kpk + usize::from(shift && xs.kpk > 1);
-                    if let Some(&sym) = xs.keysyms.get(idx) {
-                        if let Some(vk) = keysym_to_vk(sym) {
-                            push(Ev::Key(vk));
+                let sym = resolve_keysym(&xs.keysyms, xs.min_kc, xs.kpk, k.detail, k.state.bits(), xs.numlock_mask, xs.altgr_mask);
+                if sym == 0 {
+                    continue;
+                }
+                // Modifier keys never cancel a pending dead key.
+                if (0xffe1..=0xffee).contains(&sym) || sym == 0xfe03 || sym == 0xff7e || sym == 0xff7f {
+                    continue;
+                }
+                if dead_spacing_char(sym).is_some() {
+                    if xs.dead == Some(sym) {
+                        xs.dead = None;
+                        if let Some(ch) = dead_spacing_char(sym) {
+                            push(Ev::Char(ch));
                         }
-                        if (0x20..=0x7e).contains(&sym) {
-                            if let Some(ch) = char::from_u32(sym) {
-                                push(Ev::Char(ch));
+                    } else {
+                        xs.dead = Some(sym);
+                    }
+                    continue;
+                }
+                if let Some(ch) = keysym_to_char(sym) {
+                    if let Some(d) = xs.dead.take() {
+                        if let Some(composed) = compose_dead(d, ch) {
+                            push(Ev::Char(composed));
+                        } else {
+                            if let Some(accent) = dead_spacing_char(d) {
+                                push(Ev::Char(accent));
                             }
-                        } else if (0x0100_0000..=0x0110_ffff).contains(&sym) {
-                            if let Some(ch) = char::from_u32(sym - 0x0100_0000) {
-                                push(Ev::Char(ch));
-                            }
+                            push(Ev::Char(ch));
                         }
+                        continue;
+                    }
+                    if let Some(vk) = keysym_to_vk(sym) {
+                        push(Ev::Key(vk));
+                    }
+                    push(Ev::Char(ch));
+                } else {
+                    xs.dead = None;
+                    if let Some(vk) = keysym_to_vk(sym) {
+                        push(Ev::Key(vk));
                     }
                 }
             }
+            x11rb::protocol::Event::MappingNotify(_) => {
+                let (keysyms, min_kc, kpk, numlock_mask, altgr_mask) = load_keymap(&xs.conn);
+                xs.keysyms = keysyms;
+                xs.min_kc = min_kc;
+                xs.kpk = kpk;
+                xs.numlock_mask = numlock_mask;
+                xs.altgr_mask = altgr_mask;
+            }
             x11rb::protocol::Event::FocusIn(f) => push(Ev::Active(f.event as isize, true)),
-            x11rb::protocol::Event::FocusOut(f) => push(Ev::Active(f.event as isize, false)),
+            x11rb::protocol::Event::FocusOut(f) => {
+                xs.dead = None;
+                push(Ev::Active(f.event as isize, false));
+            }
             x11rb::protocol::Event::XfixesSelectionNotify(_) => push(Ev::Clipboard),
             _ => {}
         }
@@ -756,5 +927,50 @@ mod tests {
         });
         handle.join().expect("join");
         assert_eq!(next(), Some(Ev::Call(Call::Quit)));
+    }
+
+    #[test]
+    fn numpad_digits_operators_and_numlock_work() {
+        let num = xproto::KeyButMask::MOD2.bits();
+        let shift = xproto::KeyButMask::SHIFT.bits();
+        let altgr = xproto::KeyButMask::MOD5.bits();
+        // Simulated X11 keymap: keycode 87 = [KP_End, KP_1], 88 = [KP_Down, KP_2], 86 = [KP_Add, KP_Add], 91 = [KP_Delete, KP_Decimal], 129 = [KP_Separator, KP_Separator]
+        let keysyms = vec![
+            0xff9c, 0xffb1, // kc 80: KP_End / KP_1
+            0xff99, 0xffb2, // kc 81: KP_Down / KP_2
+            0xffab, 0xffab, // kc 82: KP_Add
+            0xff9f, 0xffae, // kc 83: KP_Delete / KP_Decimal
+            0xffac, 0xffac, // kc 84: KP_Separator (ABNT2 numpad comma)
+        ];
+        // With NumLock ON -> digits & decimal
+        let s1 = resolve_keysym(&keysyms, 80, 2, 80, num, num, altgr);
+        assert_eq!(keysym_to_char(s1), Some('1'));
+        assert_eq!(keysym_to_vk(s1), Some(vk::VK_1.0));
+        let s2 = resolve_keysym(&keysyms, 80, 2, 81, num, num, altgr);
+        assert_eq!(keysym_to_char(s2), Some('2'));
+        let s_add = resolve_keysym(&keysyms, 80, 2, 82, num, num, altgr);
+        assert_eq!(keysym_to_char(s_add), Some('+'));
+        let s_dec = resolve_keysym(&keysyms, 80, 2, 83, num, num, altgr);
+        assert_eq!(keysym_to_char(s_dec), Some('.'));
+        let s_sep = resolve_keysym(&keysyms, 80, 2, 84, num, num, altgr);
+        assert_eq!(keysym_to_char(s_sep), Some(','));
+
+        // With NumLock OFF (or NumLock + Shift) -> navigation keys
+        let s_end = resolve_keysym(&keysyms, 80, 2, 80, 0, num, altgr);
+        assert_eq!(keysym_to_char(s_end), None);
+        assert_eq!(keysym_to_vk(s_end), Some(vk::VK_END.0));
+        let s_del = resolve_keysym(&keysyms, 80, 2, 83, num | shift, num, altgr);
+        assert_eq!(keysym_to_vk(s_del), Some(vk::VK_DELETE.0));
+    }
+
+    #[test]
+    fn latin1_and_abnt2_dead_keys_compose_cleanly() {
+        assert_eq!(keysym_to_char(0x00e7), Some('ç'));
+        assert_eq!(keysym_to_char(0x00c7), Some('Ç'));
+        assert_eq!(compose_dead(0xfe51, 'a'), Some('á'));
+        assert_eq!(compose_dead(0xfe53, 'a'), Some('ã'));
+        assert_eq!(compose_dead(0xfe52, 'e'), Some('ê'));
+        assert_eq!(compose_dead(0xfe50, 'a'), Some('à'));
+        assert_eq!(compose_dead(0xfe51, ' '), Some('\''));
     }
 }
