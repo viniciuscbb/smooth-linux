@@ -17,7 +17,7 @@
 
 </div>
 
-> **Note:** This is an **unofficial community port to Linux** based on the original Windows 11 project **[Smooth](https://github.com/fursonek/smooth)** by **[@fursonek](https://github.com/fursonek)**. All credit for the original concept, design system, spring physics, core logic, and visual identity belongs to the original author and contributors. This fork keeps `crates/core`, `crates/motion`, and `crates/shapes` intact and replaces the Windows compositor and OS layer with a **pure-Rust Linux backend** (zero C `-dev` headers required).
+> **Note:** This is an **unofficial community port to Linux** based on the original Windows 11 project **[Smooth](https://github.com/fursonek/smooth)** by **[@fursonek](https://github.com/fursonek)**. All credit for the original concept, design system, spring physics, core logic, and visual identity belongs to the original author and contributors. This fork keeps `crates/core` and `crates/shapes` intact, tunes the springs in `crates/motion` for Linux and replaces the Windows compositor and OS layer with a **pure-Rust Linux backend** (zero C `-dev` headers required).
 
 ---
 
@@ -186,7 +186,7 @@ Each shortcut can be toggled in **Settings**.
 
 | Crate | Role | Status |
 |---|---|---|
-| [`crates/motion`](crates/motion) | Interruptible analytical springs | Kept from upstream |
+| [`crates/motion`](crates/motion) | Interruptible analytical springs | Tuned for Linux |
 | [`crates/shapes`](crates/shapes) | Color, wallpaper palette extraction, geometry | Kept from upstream |
 | [`crates/core`](crates/core) | Pure app logic (layout, search, tasks, config, i18n, feeds) | Kept from upstream |
 | [`crates/compose`](crates/compose) | Retained scene graph, glass/shadow cache, `tiny-skia` + `cosmic-text` renderer, vector icons | Rewritten for Linux (pure Rust) |

@@ -51,6 +51,14 @@ impl Spring {
 
     /// Time until the envelope is within `eps` of the travelled distance.
     pub fn settle(&self, eps: f32) -> f32 {
+        if eps >= 1.0 {
+            return 0.0;
+        }
+        if (self.zeta - 1.0).abs() < 1e-3 {
+            // Critical damping decays as (1 + ωt) exp(-ωt). Ignoring the first factor snaps large panels shut.
+            let x = -eps.ln();
+            return (x + (2.0 * (1.0 + x)).ln()) / self.omega;
+        }
         let decay = if self.zeta <= 1.0 { self.zeta * self.omega } else { self.omega * (self.zeta - (self.zeta * self.zeta - 1.0).sqrt()) };
         -eps.ln() / decay
     }
@@ -120,6 +128,9 @@ impl Animated {
             return 0.0;
         };
         let (x, v) = self.at(now);
+        if target == self.target && spring == self.spring {
+            return v;
+        }
         *self = Self { spring, from: x, velocity: v, target, start: now, instant: (x - target).abs() < 1e-4 && v.abs() < 1e-3 };
         v
     }
@@ -145,7 +156,7 @@ pub enum Speed {
 pub struct Motion {
     pub style: Style,
     pub speed: Speed,
-    /// Windows' "Animation effects" is off: everything arrives at once.
+    /// The system has disabled animations.
     pub reduced: bool,
 }
 
@@ -173,15 +184,15 @@ impl Motion {
     }
     /// The pill growing into a panel, an island opening.
     pub fn panel(&self) -> Option<Spring> {
-        self.spring(15.0, 0.78)
+        self.spring(27.0, 0.86)
     }
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
-        self.spring(19.0, 1.0)
+        self.spring(36.0, 1.0)
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
-        self.spring(22.0, 0.82)
+        self.spring(32.0, 0.88)
     }
     pub fn content_in(&self) -> Duration {
         self.time(150.0)
@@ -190,24 +201,24 @@ impl Motion {
         self.time(80.0)
     }
     pub fn popover(&self) -> Duration {
-        self.time(140.0)
+        self.time(160.0)
     }
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
     /// what is close swings the most, so the bar looks fullest where the pointer is.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
-        self.spring(23.0 + 4.0 * near, 0.78 - 0.24 * near)
+        self.spring(28.0 + 4.0 * near, 0.88 - 0.12 * near)
     }
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
-        self.spring(24.0, 1.0)
+        self.spring(34.0, 1.0)
     }
     /// When the wave that starts at the pointer gets `far` away from it.
     pub fn wave(&self, far: f32) -> Duration {
-        self.time((far / 8.0).clamp(0.0, 120.0))
+        self.time((far / 12.0).clamp(0.0, 70.0))
     }
     /// Something small that was let go, or has just appeared.
     pub fn bounce(&self) -> Option<Spring> {
-        self.spring(25.0, 0.42)
+        self.spring(40.0, 0.7)
     }
     /// What hangs on the pointer swings back.
     pub fn swing(&self) -> Option<Spring> {
@@ -218,12 +229,12 @@ impl Motion {
         if self.style == Style::Calm {
             Duration::ZERO
         } else {
-            self.time(520.0)
+            self.time(360.0)
         }
     }
     /// Light spreading from a click.
     pub fn bloom(&self) -> Duration {
-        self.time(420.0)
+        self.time(280.0)
     }
     /// A picture on its way across the screen; not at all for those who like it calm.
     pub fn flight(&self) -> Duration {
@@ -235,7 +246,7 @@ impl Motion {
     }
     /// Hover and press feedback drawn by the app itself.
     pub fn feedback(&self) -> Option<Spring> {
-        self.spring(32.0, 1.0)
+        self.spring(44.0, 1.0)
     }
 }
 
@@ -289,6 +300,34 @@ mod tests {
         a.go(mid, 20.0, Some(Spring::new(19.0, 1.0)));
         let (x2, v2) = a.at(mid);
         assert!((x - x2).abs() < 1e-3 && (v - v2).abs() < 1e-2 && v > 0.0);
+    }
+
+    #[test]
+    fn panels_arrive_quickly_and_close_without_a_last_pixel_jump() {
+        let m = Motion::default();
+        let panel = m.panel().unwrap();
+        assert!(panel.sample(0.0, 0.0, 1.0, 0.16).0 > 0.94);
+        assert!(panel.overshoot() < 0.01);
+        let t = Instant::now();
+        let mut height = Animated::new(700.0);
+        height.go(t, 48.0, m.retreat());
+        assert_eq!(height.spring.settle(1.0), 0.0);
+        let end = (1..=300).map(|ms| t + Duration::from_millis(ms)).find(|&at| height.settled(at)).unwrap();
+        assert!((height.value(end - Duration::from_millis(1)) - 48.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn repainting_the_same_target_does_not_extend_motion() {
+        let mut a = Animated::new(0.0);
+        let t = Instant::now();
+        let sp = Motion::default().follow();
+        a.go(t, 100.0, sp);
+        let uninterrupted = a;
+        a.go(t + Duration::from_millis(80), 100.0, sp);
+        for ms in (90..600).step_by(5) {
+            let now = t + Duration::from_millis(ms);
+            assert_eq!(a.settled(now), uninterrupted.settled(now));
+        }
     }
 
     #[test]

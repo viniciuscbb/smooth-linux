@@ -17,7 +17,7 @@
 
 </div>
 
-> **Aviso:** Este é um **port comunitário não oficial para Linux**, baseado no projeto original para Windows 11 **[Smooth](https://github.com/fursonek/smooth)**, criado por **[@fursonek](https://github.com/fursonek)**. Todos os créditos pelo conceito original, design, física de molas, lógica central e identidade visual pertencem ao autor e contribuidores originais. Este repositório mantém `crates/core`, `crates/motion` e `crates/shapes` intactos e substitui a camada do Windows por um compositor e backend Linux em **Rust puro** (sem precisar instalar pacotes `-dev` em C).
+> **Aviso:** Este é um **port comunitário não oficial para Linux**, baseado no projeto original para Windows 11 **[Smooth](https://github.com/fursonek/smooth)**, criado por **[@fursonek](https://github.com/fursonek)**. Todos os créditos pelo conceito original, design, física de molas, lógica central e identidade visual pertencem ao autor e contribuidores originais. Este repositório mantém `crates/core` e `crates/shapes` intactos, ajusta as molas de `crates/motion` para Linux e substitui a camada do Windows por um compositor e backend Linux em **Rust puro** (sem precisar instalar pacotes `-dev` em C).
 
 ---
 
@@ -186,7 +186,7 @@ Cada atalho pode ser ativado/desativado nas **Configurações**.
 
 | Crate | Função | Status |
 |---|---|---|
-| [`crates/motion`](crates/motion) | Física de molas analíticas interrompíveis | Mantido do original |
+| [`crates/motion`](crates/motion) | Física de molas analíticas interrompíveis | Ajustada para Linux |
 | [`crates/shapes`](crates/shapes) | Cores, paleta a partir do papel de parede e geometria | Mantido do original |
 | [`crates/core`](crates/core) | Lógica pura (layout, busca, tarefas, config, i18n, feeds) | Mantido do original |
 | [`crates/compose`](crates/compose) | Scene graph, cache de vidro/sombra, `tiny-skia` + `cosmic-text`, ícones vetoriais | Reescrito para Linux (Rust puro) |

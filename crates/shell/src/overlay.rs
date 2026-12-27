@@ -8,7 +8,7 @@ use crate::views;
 use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
-use smooth_compose::scene::{self, Visual};
+use smooth_compose::scene::{self, Prop, Visual};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
 use smooth_platform::Result;
 use smooth_core::config::{Edge, Island};
@@ -390,6 +390,16 @@ impl Overlay {
         let size = (self.m.w as f32, self.m.h as f32);
         let first = self.bar.is_empty();
         let unseen = std::mem::take(&mut self.unseen);
+        let now = Instant::now();
+
+        // Islands pushed off a narrow screen travel with the panel edge while fading out or back in.
+        let owner = grown.map(|p| p.0).or_else(|| self.bar.iter().find(|(_, s)| !matches!(s.what, What::Island(_))).map(|p| p.0));
+        let edges = owner.and_then(|i| {
+            let from = self.surface(Slot::Bar(i))?.glass.shape(now).rect;
+            let to = px(places.iter().find(|p| p.0 == i)?.1, self.scale);
+            Some((from, to))
+        });
+        let shift = |r: Rect| edges.map_or(0.0, |(from, to)| if r.cx() * self.scale < from.cx() { to.x - from.x } else { to.right() - from.right() });
 
         let mut old = std::mem::take(&mut self.bar);
         for (i, r) in &places {
@@ -405,7 +415,7 @@ impl Overlay {
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
-                    s.update(&cx, &what, *r, dirty, spring);
+                    s.update(&cx, &what, *r, dirty, spring, now)?;
                     if opens || held {
                         s.glass.lift(0.0, motion.feedback());
                         // Panels lie above the other islands.
@@ -428,6 +438,7 @@ impl Overlay {
                         s.glass.show()?;
                     } else {
                         s.glass.pop_in(px(*r, self.scale).center_point(), motion.popover())?;
+                        c.visual.spring_after(Prop::OffsetX, Some(-shift(*r)), 0.0, motion.retreat(), Duration::ZERO, now);
                     }
                     self.carriers.push((*i, c));
                     self.bar.push((*i, s));
@@ -435,8 +446,11 @@ impl Overlay {
             }
         }
         for (i, s) in old {
-            s.glass.pop_out(motion.popover());
+            s.glass.pop_out(motion.content_out())?;
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
+            if let Some(c) = &c {
+                c.visual.spring_to(Prop::OffsetX, shift(s.rect), motion.panel(), now);
+            }
             self.leaving.push((s, c));
         }
 
@@ -467,7 +481,7 @@ impl Overlay {
                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
-                    s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) });
+                    s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) }, now)?;
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
@@ -518,7 +532,7 @@ impl Overlay {
         let size = (self.m.w as f32, self.m.h as f32);
         let card = cargo.and_then(|c| Some((What::Carried(c.win), self.card(c)?)));
         match (self.cargo.as_mut(), &card) {
-            (Some(s), Some((what, r))) => s.update(&cx, what, *r, dirty, None)?,
+            (Some(s), Some((what, r))) => s.update(&cx, what, *r, dirty, None, Instant::now())?,
             (None, Some((what, r))) => {
                 // At once: it takes the place of what the pointer was on.
                 let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0))?;
@@ -702,6 +716,7 @@ impl Overlay {
             Slot::Pop => self.pop.as_mut(),
             Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1),
         }?;
+        self.needs_present = true;
         Some(f(&cx, surface))
     }
     /// What is at a point, from the top layer down.
@@ -767,20 +782,20 @@ impl Overlay {
         for (i, s, c, on) in list {
             let f = far(s.rect);
             // Gathered under the pointer, from where they spread out.
-            let pull = if self.alone { 0.0 } else { ((x - s.rect.cx()) * 0.24).clamp(-150.0, 150.0) * self.scale };
+            let pull = if self.alone { 0.0 } else { ((x - s.rect.cx()) * 0.08).clamp(-40.0, 40.0) * self.scale };
             let _ = if on {
                 let after = motion.wave(f - first);
-                if i == Island::Apps {
-                    let _ = s.page.emerge(&cx, x - s.rect.x, after);
+                if i == Island::Apps && c.hidden() {
+                    let _ = s.page.emerge(&cx, (x - s.rect.x).clamp(0.0, s.rect.w), after);
                 }
                 // What grows from less swings further, so the place of the pointer stands out.
                 let near = (1.0 - f / 600.0).max(0.0);
-                c.enter(Away { x: pull, y: dy, scale: 0.66 - 0.36 * near }, motion.emerge(near), after, motion.content_out())
+                c.enter(Away { x: pull, y: dy, scale: 0.96 - 0.06 * near }, motion.emerge(near), after, motion.content_out())
             } else {
                 // The furthest go first, the last one is where the pointer was.
                 let after = motion.wave((last - f) * 0.4);
                 longest = longest.max(after);
-                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.72 }, motion.sink(), after, motion.popover())
+                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.94 }, motion.sink(), after, motion.popover())
             };
         }
         longest + motion.popover()
@@ -953,6 +968,7 @@ impl Overlay {
             self.thumbs_for.clear();
             let list = self.wanted_pictures();
             self.thumbs.show(&list, 9.0 * self.scale);
+            self.needs_present = true;
         }
         soon(self.thumbs_at);
         let panels = &self.panels;
@@ -994,6 +1010,7 @@ impl Overlay {
     /// and blit it to the X11 overlay window.
     pub fn present(&mut self, now: Instant, force: bool) {
         if self.m.w <= 0 || self.m.h <= 0 {
+            self.needs_present = false;
             return;
         }
         if self.side == Side::Gone && self.hide_at.is_none() {
@@ -1048,10 +1065,11 @@ impl Overlay {
             );
         }
         self.prev_bounds = cur;
-        self.needs_present = false;
+        // Present the final, fully settled frame even if the last animation ends between refreshes.
+        self.needs_present = anim;
     }
     pub fn animating(&self, now: Instant) -> bool {
-        scene::has_active(&self.root, now)
+        (self.side != Side::Gone || self.hide_at.is_some()) && scene::has_active(&self.root, now)
     }
 }
 

@@ -200,12 +200,13 @@ impl Body {
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
         // Show for a moment where we are.
         self.mark(cx.scale, spring)?;
+        let now = Instant::now();
         self.thumb.animate_kf(KeyframeAnim {
             prop: Prop::Opacity,
-            start: Instant::now(),
+            start: now,
             delay: Duration::ZERO,
             duration: Duration::from_millis(900),
-            keys: vec![(0.0, 0.0), (0.1, 1.0), (0.6, 1.0), (1.0, 0.0)],
+            keys: vec![(0.0, self.thumb.get_val(Prop::Opacity, now)), (0.1, 1.0), (0.6, 1.0), (1.0, 0.0)],
             ease_out: true,
             repeat: false,
             auto_reverse: false,
@@ -509,7 +510,7 @@ impl Page {
                     }
                     if fresh && !first {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                        scale(&l.visual, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                        scale(&l.visual, Some(0.9), 1.0, cx.motion.bounce(), Duration::ZERO)?;
                     }
                 }
             }
@@ -520,7 +521,7 @@ impl Page {
         for (_, l) in old {
             let v: Visual = match (&l.pic, &l.dot) {
                 (Some((holder, l)), _) => {
-                    zoom(&l.visual, None, 0.4, out)?;
+                    zoom(&l.visual, None, 0.92, out)?;
                     holder.clone()
                 }
                 (_, Some(d)) => d.visual.clone(),
@@ -555,24 +556,24 @@ impl Page {
         let v = l.visual.clone();
         match p {
             _ if cx.motion.reduced => Ok(()),
-            Poke::Down => scale(&v, None, 0.8, cx.motion.feedback(), Duration::ZERO),
+            Poke::Down => scale(&v, None, 0.95, cx.motion.feedback(), Duration::ZERO),
             Poke::Up => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
             Poke::Hop(_) if cx.motion.hop().is_zero() => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
             // A smaller hop takes less time.
             Poke::Hop(high) => play::hop(&v, high * up, cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
-            Poke::Dip => play::dip(&v, 7.0 * up, cx.motion.bounce()),
+            Poke::Dip => play::dip(&v, 5.0 * up, cx.motion.bounce()),
         }
     }
     /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
     pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
+        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 12.0 } else { -12.0 } * cx.scale;
         for l in self.sprites.values().filter(|l| l.sprite.magnify) {
             let Some((_, p)) = &l.pic else { continue };
             let far = (l.sprite.r.cx() - x).abs();
-            let after = after + cx.motion.wave(far * 2.2);
+            let after = after + cx.motion.wave(far * 1.5);
             let on = cx.motion.emerge((1.0 - far / 400.0).max(0.0));
             go(&p.visual, Prop::OffsetY, on.map(|_| down), 0.0, on, after)?;
-            scale(&p.visual, on.map(|_| 0.3), 1.0, on, after)?;
+            scale(&p.visual, on.map(|_| 0.9), 1.0, on, after)?;
         }
         Ok(())
     }
@@ -589,6 +590,9 @@ impl Page {
 
     /// A place gives way under the finger and lights up from there; `None` when it is let go.
     pub fn press(&mut self, cx: &Cx, p: Place, at: Option<(f32, f32)>) -> Result<()> {
+        if cx.motion.reduced {
+            return Ok(());
+        }
         let k = cx.scale;
         let frame = match p {
             Place::Chrome(_) => self.hover.as_ref(),
@@ -811,7 +815,7 @@ impl Surface {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
-    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>, now: Instant) -> Result<()> {
         let key = views::key(cx.st, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
@@ -841,23 +845,23 @@ impl Surface {
             }
             next.paint(cx, &self.glass, what, r, false)?;
             let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
-            if !into.is_zero() {
-                let (ax, ay) = self.glass.anchor();
-                for v in [&next.root, &next.above] {
-                    fade(v, Some(0.0), 1.0, into, out.mul_f32(0.5))?;
-                    // It opens up together with the glass.
-                    v.set_center(next.size.w * ax, next.size.h * ay);
-                    zoom(v, Some(0.95), 1.0, into * 3)?;
-                }
-            }
             let was = std::mem::replace(&mut self.page, next);
-            was.leave(out)?;
-            self.old.push((was, Instant::now() + out));
+            // Typing in Start replaces the results immediately, even while the glass is moving.
+            if into.is_zero() || (!other && *what == What::Start) {
+                was.remove(&self.glass);
+            } else {
+                for v in [&self.page.root, &self.page.above] {
+                    fade(v, Some(0.0), 1.0, into, out / 3)?;
+                    zoom(v, Some(0.97), 1.0, into + out)?;
+                }
+                was.leave(out)?;
+                self.old.push((was, Instant::now() + out));
+            }
         } else if sized || other || dirty & views::topics(what) != 0 {
             self.page.paint(cx, &self.glass, what, r, false)?;
         }
         self.rect = r;
-        self.glass.move_to(self.shape(cx, r), spring)
+        self.glass.move_at(self.shape(cx, r), spring, now)
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {

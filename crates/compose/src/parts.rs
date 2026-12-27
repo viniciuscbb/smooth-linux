@@ -71,10 +71,11 @@ impl Frame {
         fade(&self.visual, None, 1.0, time, Duration::ZERO)
     }
     pub fn squeeze(&self, by: f32, on: Option<Spring>) -> crate::Result<()> {
+        let r = self.at().unwrap_or_default();
         let now = Instant::now();
-        let s = (1.0 - by).clamp(0.85, 1.05);
-        self.visual.spring_to(Prop::ScaleX, s, on, now);
-        self.visual.spring_to(Prop::ScaleY, s, on, now);
+        let scale = |size: f32| (1.0 - by / size.max(1.0)).clamp(0.97, 1.0);
+        self.visual.spring_to(Prop::ScaleX, scale(r.w), on, now);
+        self.visual.spring_to(Prop::ScaleY, scale(r.h), on, now);
         Ok(())
     }
     pub fn hide(&self, time: Duration) -> crate::Result<()> {

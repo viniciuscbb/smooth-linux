@@ -197,6 +197,7 @@ pub struct Node {
     pub rotation: Animated,
     pub radius: Animated,
     pub anchor: (f32, f32),
+    pub(crate) pinned: bool,
     pub center: Option<(f32, f32)>,
     pub visible: bool,
     pub clip: ClipMode,
@@ -239,6 +240,7 @@ impl Visual {
             rotation: Animated::new(0.0),
             radius: Animated::new(0.0),
             anchor: (0.0, 0.0),
+            pinned: false,
             center: None,
             visible: true,
             clip: ClipMode::None,
@@ -319,17 +321,13 @@ impl Visual {
         self.0.borrow_mut().children.retain(|c| !Rc::ptr_eq(&c.0, &child.0));
     }
     pub fn spring_to(&self, prop: Prop, target: f32, spring: Option<Spring>, now: Instant) {
-        let mut n = self.0.borrow_mut();
-        n.kf.retain(|k| k.prop != prop);
-        n.delayed.retain(|d| d.prop != prop);
-        let a = prop_mut(&mut n, prop);
-        a.go(now, target, spring);
+        self.spring_after(prop, None, target, spring, Duration::ZERO, now);
     }
     pub fn spring_after(&self, prop: Prop, from: Option<f32>, target: f32, spring: Option<Spring>, delay: Duration, now: Instant) {
         let mut n = self.0.borrow_mut();
-        n.kf.retain(|k| k.prop != prop);
+        let current = n.kf.iter().position(|k| k.prop == prop).map(|i| n.kf.swap_remove(i).sample(now).0);
         n.delayed.retain(|d| d.prop != prop);
-        if let Some(f) = from {
+        if let Some(f) = from.or(current) {
             prop_mut(&mut n, prop).set(f);
         }
         match (spring, delay.is_zero()) {
@@ -420,6 +418,9 @@ pub fn has_active(root: &Visual, now: Instant) -> bool {
     if any_spring || !n.kf.is_empty() || !n.delayed.is_empty() {
         return true;
     }
+    if n.opacity.target() <= 0.0 {
+        return false;
+    }
     if let NodeContent::Wave { levels, .. } = &n.content {
         if levels.iter().any(|l| !l.settled(now)) {
             return true;
@@ -465,15 +466,14 @@ pub fn tick_tree(root: &Visual, now: Instant) {
             prop_mut(&mut n, p).set(v);
         }
     }
-    let kids = n.children.clone();
-    drop(n);
-    for c in kids {
-        tick_tree(&c, now);
+    for c in &n.children {
+        tick_tree(c, now);
     }
 }
 
 #[derive(Clone, Copy)]
 struct RenderCtx {
+    parent_size: (f32, f32),
     screen_w: f32,
     screen_h: f32,
     ox: f32,
@@ -713,7 +713,7 @@ fn clip_rounded_rect_inplace(pm: &mut PixmapMut<'_>, rx: f32, ry: f32, rw: f32, 
 /// in `root` (including glass drop-shadow reach), clamped to `[0, screen_w] × [0, screen_h]`.
 pub fn visible_bounds(root: &Visual, screen_w: u32, screen_h: u32, now: Instant) -> Option<(i32, i32, u32, u32)> {
     let mut acc: Option<(f32, f32, f32, f32)> = None;
-    walk_bounds(root, now, Transform::identity(), 1.0, &mut acc);
+    walk_bounds(root, now, Transform::identity(), (0.0, 0.0), 1.0, &mut acc);
     let (mut min_x, mut min_y, mut max_x, mut max_y) = acc?;
     min_x = (min_x - 4.0).floor().max(0.0);
     min_y = (min_y - 4.0).floor().max(0.0);
@@ -747,9 +747,9 @@ fn expand_bounds(acc: &mut Option<(f32, f32, f32, f32)>, tf: Transform, x0: f32,
     }
 }
 
-fn node_transform(n: &Node, now: Instant, parent_tf: Transform) -> (Transform, f32, f32, f32) {
-    let x = node_val(n, Prop::OffsetX, n.x.value(now), now);
-    let y = node_val(n, Prop::OffsetY, n.y.value(now), now);
+fn node_transform(n: &Node, now: Instant, parent_tf: Transform, parent_size: (f32, f32)) -> (Transform, f32, f32, f32) {
+    let mut x = node_val(n, Prop::OffsetX, n.x.value(now), now);
+    let mut y = node_val(n, Prop::OffsetY, n.y.value(now), now);
     let w = node_val(n, Prop::Width, n.w.value(now), now);
     let h = node_val(n, Prop::Height, n.h.value(now), now);
     let mut sx = node_val(n, Prop::ScaleX, n.scale_x.value(now), now);
@@ -757,24 +757,31 @@ fn node_transform(n: &Node, now: Instant, parent_tf: Transform) -> (Transform, f
     let rot = node_val(n, Prop::Rotation, n.rotation.value(now), now);
     let radius = node_val(n, Prop::Radius, n.radius.value(now), now);
 
-    // Dock pointer lens magnification (smooth spring-tracked X & strength)
+    // Each page keeps its own raster size while the glass reveals it from the shared anchor.
+    if n.pinned {
+        x += (parent_size.0 - w) * n.anchor.0;
+        y += (parent_size.1 - h) * n.anchor.1;
+    }
+
+    let (cx, cy) = n.center.unwrap_or((n.anchor.0 * w, n.anchor.1 * h));
+    // Make room on either side of the pointer and lift each icon away from its resting edge.
     if let Some((ls, reach, max_k)) = &n.lens {
         let s = ls.borrow();
         let strength = s.strength.value(now);
         if strength > 0.005 {
-            let cx = x + w * 0.5;
-            let d = (s.x.value(now) - cx).abs();
-            if d < *reach {
-                let u = (1.0 - d / *reach).clamp(0.0, 1.0);
+            let dx = x + w * 0.5 - s.x.value(now);
+            if dx.abs() < *reach {
+                let u = 1.0 - dx.abs() / *reach;
                 let curve = u * u * (3.0 - 2.0 * u);
-                let k = 1.0 + (*max_k - 1.0) * curve * strength;
-                sx *= k;
-                sy *= k;
+                let growth = (*max_k - 1.0) * curve * strength;
+                x += dx * growth * 0.5;
+                y += (h * 0.5 - cy) * growth * 0.5;
+                sx *= 1.0 + growth;
+                sy *= 1.0 + growth;
             }
         }
     }
 
-    let (cx, cy) = n.center.unwrap_or((n.anchor.0 * w, n.anchor.1 * h));
     let mut tf = parent_tf.pre_translate(x, y);
     if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 || rot.abs() > 1e-4 {
         tf = tf.pre_translate(cx, cy);
@@ -786,7 +793,7 @@ fn node_transform(n: &Node, now: Instant, parent_tf: Transform) -> (Transform, f
     (tf, w, h, radius)
 }
 
-fn walk_bounds(v: &Visual, now: Instant, parent_tf: Transform, parent_op: f32, acc: &mut Option<(f32, f32, f32, f32)>) {
+fn walk_bounds(v: &Visual, now: Instant, parent_tf: Transform, parent_size: (f32, f32), parent_op: f32, acc: &mut Option<(f32, f32, f32, f32)>) {
     let n = v.0.borrow();
     if !n.visible {
         return;
@@ -795,7 +802,7 @@ fn walk_bounds(v: &Visual, now: Instant, parent_tf: Transform, parent_op: f32, a
     if op <= 0.002 {
         return;
     }
-    let (tf, w, h, _) = node_transform(&n, now, parent_tf);
+    let (tf, w, h, _) = node_transform(&n, now, parent_tf, parent_size);
     if w > 0.0 && h > 0.0 {
         match &n.content {
             NodeContent::Empty => {}
@@ -811,10 +818,12 @@ fn walk_bounds(v: &Visual, now: Instant, parent_tf: Transform, parent_op: f32, a
     if n.children.is_empty() {
         return;
     }
-    let kids = n.children.clone();
-    drop(n);
-    for c in &kids {
-        walk_bounds(c, now, tf, op, acc);
+    if !matches!(n.clip, ClipMode::None) {
+        expand_bounds(acc, tf, 0.0, 0.0, w, h);
+        return;
+    }
+    for c in &n.children {
+        walk_bounds(c, now, tf, (w, h), op, acc);
     }
 }
 
@@ -1432,13 +1441,7 @@ fn apply_edge_fade_inplace(pm: &mut PixmapMut<'_>, fade_top: f32, fade_bottom: f
 /// wallpaper pixmap at the same resolution as `target`, if available.
 pub fn composite_into(root: &Visual, target: &mut Pixmap, bg_wall: Option<&Pixmap>, now: Instant) {
     tick_tree(root, now);
-    let ctx = RenderCtx {
-        screen_w: target.width() as f32,
-        screen_h: target.height() as f32,
-        ox: 0.0,
-        oy: 0.0,
-        wall_id: bg_wall.map_or(0, |p| p.data().as_ptr() as u64),
-    };
+    let ctx = RenderCtx { parent_size: (0.0, 0.0), screen_w: target.width() as f32, screen_h: target.height() as f32, ox: 0.0, oy: 0.0, wall_id: bg_wall.map_or(0, |p| p.data().as_ptr() as u64) };
     let mut pm = target.as_mut();
     render_node(root, &mut pm, bg_wall, now, Transform::identity(), 1.0, ctx, false);
 }
@@ -1472,13 +1475,7 @@ pub fn composite_region_rgba_with<R>(
     };
     tick_tree(root, now);
     let wall_pm = bg_wall.and_then(|b| b.pixmap());
-    let ctx = RenderCtx {
-        screen_w: screen_w.max(1) as f32,
-        screen_h: screen_h.max(1) as f32,
-        ox: rx as f32,
-        oy: ry as f32,
-        wall_id: bg_wall.map_or(0, |b| b.id),
-    };
+    let ctx = RenderCtx { parent_size: (0.0, 0.0), screen_w: screen_w.max(1) as f32, screen_h: screen_h.max(1) as f32, ox: rx as f32, oy: ry as f32, wall_id: bg_wall.map_or(0, |b| b.id) };
     let root_tf = Transform::from_translate(-(rx as f32), -(ry as f32));
     render_node(root, &mut pm, wall_pm.as_deref(), now, root_tf, 1.0, ctx, false);
 
@@ -1590,7 +1587,7 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
         || !n.scale_y.settled(now)
         || !n.rotation.settled(now)
         || n.kf.iter().any(|k| matches!(k.prop, Prop::OffsetX | Prop::OffsetY | Prop::ScaleX | Prop::ScaleY | Prop::Rotation));
-    let (tf, w, h, radius) = node_transform(&n, now, parent_tf);
+    let (tf, w, h, radius) = node_transform(&n, now, parent_tf, ctx.parent_size);
 
     match &n.content {
         NodeContent::Empty => {}
@@ -2018,15 +2015,12 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
     if n.children.is_empty() {
         return;
     }
-    let kids = n.children.clone();
+    let ctx = RenderCtx { parent_size: (w, h), ..ctx };
     let clip = n.clip;
-    let fade_top = n.fade_top;
-    let fade_bottom = n.fade_bottom;
-    drop(n);
 
     match clip {
         ClipMode::None => {
-            for c in &kids {
+            for c in &n.children {
                 render_node(c, target, bg_wall, now, tf, op, ctx, node_animating);
             }
         }
@@ -2053,9 +2047,13 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
             if let Some(mut tmp) = PixmapMut::from_bytes(&mut tbuf[..cbytes], cw, ch) {
                 let local_tf = tf.post_translate(-bx0 as f32, -by0 as f32);
                 let child_ctx = RenderCtx { ox: ctx.ox + bx0 as f32, oy: ctx.oy + by0 as f32, ..ctx };
-                for c in &kids {
+                for c in &n.children {
                     render_node(c, &mut tmp, bg_wall, now, local_tf, op, child_ctx, node_animating);
                 }
+                // Soften the moving edge of a reveal until the whole page fits.
+                let reveal = (n.h.target() - h).abs().min(rad) * 2.0;
+                let fade_top = n.fade_top.max(reveal * n.anchor.1);
+                let fade_bottom = n.fade_bottom.max(reveal * (1.0 - n.anchor.1));
                 if fade_top > 0.5 || fade_bottom > 0.5 {
                     apply_edge_fade_inplace(&mut tmp, fade_top, fade_bottom);
                 }
@@ -2099,6 +2097,64 @@ mod tests {
     use crate::glass::{Backdrop, Glass, GlassStyle, Shape};
     use smooth_shapes::color::Palette;
     use smooth_shapes::rect;
+
+    #[test]
+    fn lens_spreads_neighbours_and_lifts_away_from_either_edge() {
+        let lens = crate::parts::Lens::new(&Gfx::new().unwrap()).unwrap();
+        lens.follow(100.0).unwrap();
+        lens.strength(1.0, Duration::ZERO).unwrap();
+        let icon = Visual::new();
+        icon.set_size(32.0, 32.0);
+        lens.attach(&icon, 92.0, 1.4).unwrap();
+        for (dx, edge) in [(-40.0, 0.0), (40.0, 32.0)] {
+            icon.set_offset(84.0 + dx, 0.0);
+            icon.set_center(16.0, edge);
+            let (tf, ..) = node_transform(&icon.0.borrow(), Instant::now(), Transform::identity(), (0.0, 0.0));
+            let mut center = Point::from_xy(16.0, 16.0);
+            tf.map_point(&mut center);
+            assert!((center.x - 100.0) * dx.signum() > dx.abs());
+            assert!((center.y - edge).abs() > 16.0);
+        }
+    }
+
+    #[test]
+    fn pages_stay_on_the_glass_edge_during_a_morph() {
+        let gfx = Gfx::new().unwrap();
+        for edge in [0.0, 1.0] {
+            let glass = Glass::new(&gfx, (800.0, 700.0)).unwrap();
+            glass.set_anchor(0.5, edge).unwrap();
+            let shape = |w, h| Shape { rect: rect(400.0 - w / 2.0, 50.0 + (600.0 - h) * edge, w, h), radius: 20.0 };
+            glass.move_to(shape(160.0, 48.0), None).unwrap();
+            glass.show().unwrap();
+            let page = Visual::new();
+            glass.pin(&page, 440.0, 480.0).unwrap();
+            let mark = Visual::new();
+            mark.set_size(8.0, 8.0);
+            mark.set_offset(216.0, 12.0 + 448.0 * edge);
+            mark.0.borrow_mut().content = NodeContent::Solid(Color::WHITE);
+            page.add_top(&mark);
+            glass.content.add_top(&page);
+            glass.move_to(shape(440.0, 480.0), smooth_motion::Motion::default().panel()).unwrap();
+            for ms in [0, 55, 100, 500] {
+                let mut pm = Pixmap::new(800, 700).unwrap();
+                composite_into(&glass.root, &mut pm, None, Instant::now() + Duration::from_millis(ms));
+                assert_eq!(pm.pixel(400, if edge == 0.0 { 66 } else { 634 }).unwrap().red(), 255, "edge={edge} ms={ms}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_carrier_does_not_keep_its_children_awake() {
+        let root = Visual::new();
+        root.set_opacity(0.0);
+        let child = Visual::new();
+        root.add_top(&child);
+        let now = Instant::now();
+        child.spring_to(Prop::OffsetX, 100.0, smooth_motion::Motion::default().follow(), now);
+        assert!(!has_active(&root, now));
+        crate::glass::fade(&root, None, 1.0, Duration::from_millis(120), Duration::ZERO).unwrap();
+        assert!(has_active(&root, now));
+    }
 
     #[test]
     fn clipped_glass_content_is_visible() {

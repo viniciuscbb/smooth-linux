@@ -38,9 +38,13 @@ impl Carrier {
         self.visual.set_visible(false);
         Ok(())
     }
+    pub fn hidden(&self) -> bool {
+        self.gone.get().is_some_and(|t| Instant::now() >= t)
+    }
     /// Come from there to where it belongs. If it has not quite left yet, it smoothly turns around.
     pub fn enter(&self, from: Away, on: Option<Spring>, after: Duration, time: Duration) -> crate::Result<()> {
-        let hidden = self.gone.take().is_some_and(|t| Instant::now() >= t);
+        let hidden = self.hidden();
+        self.gone.set(None);
         let start = |v| hidden.then_some(v);
         let after = if hidden { after } else { Duration::ZERO };
         self.visual.set_visible(true);
@@ -54,7 +58,9 @@ impl Carrier {
         go(&self.visual, Prop::OffsetX, None, to.x, on, after)?;
         go(&self.visual, Prop::OffsetY, None, to.y, on, after)?;
         scale(&self.visual, None, to.scale, on, after)?;
-        fade(&self.visual, None, 0.0, time, after)
+        // Let the glass start moving before it dissolves over the edge.
+        let hold = time / 4;
+        fade(&self.visual, None, 0.0, time - hold, after + hold)
     }
 }
 
@@ -63,22 +69,24 @@ pub fn hop(v: &Visual, up: f32, time: Duration) -> crate::Result<()> {
     if time.is_zero() {
         return Ok(());
     }
-    v.animate_kf(KeyframeAnim {
-        prop: Prop::OffsetY,
-        start: Instant::now(),
-        delay: Duration::ZERO,
-        duration: time,
-        keys: vec![(0.0, 0.0), (0.35, -up), (0.7, 0.0), (0.85, -up * 0.35), (1.0, 0.0)],
-        ease_out: true,
-        repeat: false,
-        auto_reverse: false,
-    });
+    let now = Instant::now();
+    let start = v.get_val(Prop::OffsetY, now);
+    // Two ballistic arcs. A rebound lasting a third as long reaches a ninth of the height.
+    let keys = (0..=16)
+        .map(|i| {
+            let (u, height, from) = if i <= 12 { (i as f32 / 12.0, up, start) } else { ((i - 12) as f32 / 4.0, up / 9.0, 0.0) };
+            let y = from * (1.0 - 2.0 * u).max(0.0).powi(2) - 4.0 * height * u * (1.0 - u);
+            (i as f32 / 16.0, y)
+        })
+        .collect();
+    v.animate_kf(KeyframeAnim { prop: Prop::OffsetY, start: now, delay: Duration::ZERO, duration: time, keys, ease_out: false, repeat: false, auto_reverse: false });
     Ok(())
 }
 
 /// Subtle dip downward on press, springing cleanly back to rest.
 pub fn dip(v: &Visual, down: f32, on: Option<Spring>) -> crate::Result<()> {
-    go(v, Prop::OffsetY, Some(down), 0.0, on, Duration::ZERO)
+    go(v, Prop::OffsetY, None, down, on, Duration::ZERO)?;
+    go(v, Prop::OffsetY, None, 0.0, on, on.map_or(Duration::ZERO, |s| s.period() * 2))
 }
 
 /// A dragged preview or card that follows the pointer with velocity tilt.
@@ -204,11 +212,31 @@ mod tests {
     use smooth_shapes::rect;
 
     #[test]
+    fn hop_keeps_the_current_height_and_lands_on_its_feet() {
+        let v = Visual::new();
+        let time = Duration::from_millis(360);
+        for up in [15.0, -15.0] {
+            v.set_offset(0.0, -up * 0.5);
+            hop(&v, up, time).unwrap();
+            let start = v.0.borrow().kf[0].start;
+            let y = |t| v.get_val(Prop::OffsetY, start + time.mul_f32(t));
+            assert_eq!(y(0.0), -up * 0.5);
+            assert_eq!(y(0.375), -up);
+            assert!(y(0.5).abs() > up.abs() * 0.85);
+            assert_eq!(y(0.75), 0.0);
+            assert_eq!(y(1.0), 0.0);
+            v.spring_to(Prop::OffsetY, 0.0, smooth_motion::Motion::default().bounce(), start + time.mul_f32(0.375));
+            assert_eq!(y(0.375), -up);
+        }
+    }
+
+    #[test]
     fn dip_springs_back_to_zero() {
         let v = Visual::new();
         let sp = Spring::new(28.0, 0.72);
         dip(&v, 7.0, Some(sp)).expect("dip");
         let t_later = Instant::now() + Duration::from_secs(2);
+        scene::tick_tree(&v, t_later);
         let y = v.0.borrow().y.value(t_later);
         assert!(y.abs() < 0.05, "expected icon OffsetY to return to 0.0 after dip, got {y}");
     }

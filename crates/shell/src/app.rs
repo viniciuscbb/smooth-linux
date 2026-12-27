@@ -400,8 +400,7 @@ impl App {
                     o.mark_dirty();
                 }
             }
-            let animating = self.screens.iter().any(|o| o.animating(now));
-            let any_want_present = first || animating || self.screens.iter().any(|o| o.needs_present());
+            let any_want_present = first || self.screens.iter().any(|o| o.needs_present() || o.animating(now));
             if any_want_present {
                 let frame_budget = self.frame_budget;
                 if first || now >= next_frame {
@@ -409,13 +408,12 @@ impl App {
                         o.present(now, first);
                     }
                     first = false;
-                    let after_present = Instant::now();
-                    // Phase-lock to steady cadence; snap forward only if idle or >2 frames behind.
-                    next_frame += frame_budget;
-                    if next_frame <= after_present || next_frame > after_present + frame_budget * 2 {
-                        next_frame = after_present + frame_budget;
+                    // After idle or a missed frame, count from the start of this frame so painting uses part of the budget.
+                    if now >= next_frame + frame_budget {
+                        next_frame = now;
                     }
-                    if self.screens.iter().any(|o| o.animating(after_present)) {
+                    next_frame += frame_budget;
+                    if self.screens.iter().any(|o| o.needs_present()) {
                         next = Some(next.map_or(next_frame, |n| n.min(next_frame)));
                     }
                 } else {

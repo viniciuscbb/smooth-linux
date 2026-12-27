@@ -79,6 +79,7 @@ impl Glass {
     pub fn new(_gfx: &Rc<Gfx>, _overlay: (f32, f32)) -> crate::Result<Glass> {
         let root = Visual::new();
         root.set_visible(false);
+        root.set_anchor(0.5, 0.5);
         let body = Visual::new();
         body.0.borrow_mut().content = NodeContent::Glass {
             shadow_alpha: 0.32,
@@ -92,7 +93,8 @@ impl Glass {
             radius: 16.0,
         };
         let content = Visual::new();
-        content.set_clip(ClipMode::Rounded(16.0));
+        content.set_anchor(0.5, 0.5);
+        content.set_clip(ClipMode::Rounded(0.0));
         let above = Visual::new();
         root.add_top(&body);
         root.add_top(&content);
@@ -149,6 +151,9 @@ impl Glass {
     }
     pub fn pin(&self, v: &Visual, w: f32, h: f32) -> crate::Result<()> {
         v.set_size(w, h);
+        let mut n = v.0.borrow_mut();
+        n.anchor = self.anchor();
+        n.pinned = true;
         Ok(())
     }
     fn sync_rest(&self, x: f32, y: f32, w: f32, h: f32) {
@@ -169,6 +174,7 @@ impl Glass {
     pub fn set_anchor(&self, ax: f32, ay: f32) -> crate::Result<()> {
         self.anchor.set((ax, ay));
         self.root.set_anchor(ax, ay);
+        self.content.set_anchor(ax, ay);
         let r = self.target().rect;
         self.sync_rest(r.x, r.y, r.w, r.h);
         Ok(())
@@ -177,7 +183,10 @@ impl Glass {
         self.anchor.get()
     }
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> crate::Result<()> {
-        let now = Instant::now();
+        self.move_at(s, spring, Instant::now())
+    }
+    /// Use one start time for all neighbours, including those that took longer to paint.
+    pub fn move_at(&self, s: Shape, spring: Option<Spring>, now: Instant) -> crate::Result<()> {
         let first = !self.initialized.replace(true);
         let changed = {
             let mut guard = self.anim.borrow_mut();
@@ -201,21 +210,14 @@ impl Glass {
             let a = self.anim.borrow();
             (a.x.target(), a.y.target(), a.w.target(), a.h.target(), a.r.target())
         };
-        let (ax, ay) = self.anchor.get();
-        let cx = ax * w;
-        let cy = ay * h;
-        self.root.set_center(cx, cy);
         self.sync_rest(x, y, w, h);
+        self.root.spring_to(Prop::OffsetX, x, spring, now);
+        self.root.spring_to(Prop::OffsetY, y, spring, now);
         for v in [&self.root, &self.body, &self.content, &self.above] {
-            if v as *const _ == &self.root as *const _ {
-                v.spring_to(Prop::OffsetX, x, spring, now);
-                v.spring_to(Prop::OffsetY, y, spring, now);
-            }
             v.spring_to(Prop::Width, w, spring, now);
             v.spring_to(Prop::Height, h, spring, now);
             v.spring_to(Prop::Radius, r, spring, now);
         }
-        self.content.set_clip(ClipMode::Rounded(r));
         if let NodeContent::Glass { radius, .. } = &mut self.body.0.borrow_mut().content {
             *radius = r;
         }
@@ -259,9 +261,7 @@ impl Glass {
         if self.pressed.replace(down) == down {
             return Ok(());
         }
-        let r = self.target().rect;
-        self.root.set_center(r.w * 0.5, r.h * 0.5);
-        let target = if down { 0.955 } else { 1.0 };
+        let target = if down { 0.97 } else { 1.0 };
         let now = Instant::now();
         self.root.spring_to(Prop::ScaleX, target, on, now);
         self.root.spring_to(Prop::ScaleY, target, on, now);
@@ -284,7 +284,7 @@ impl Glass {
         }
         let r = self.target().rect;
         self.root.set_center(from.0 - r.x, from.1 - r.y);
-        zoom(&self.root, Some(0.93), 1.0, time)?;
+        zoom(&self.root, Some(0.95), 1.0, time)?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         Ok(())
     }
@@ -310,9 +310,6 @@ impl Glass {
             }
             return Ok(Some(until));
         }
-        if !self.settled(now) {
-            return Ok(Some(now + Duration::from_millis(16)));
-        }
         Ok(None)
     }
 }
@@ -320,7 +317,7 @@ impl Glass {
 pub fn fade(v: &Visual, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> crate::Result<()> {
     let now = Instant::now();
     let start = from.unwrap_or_else(|| v.get_val(Prop::Opacity, now));
-    if time.is_zero() && delay.is_zero() {
+    if start == to || (time.is_zero() && delay.is_zero()) {
         v.put_val(Prop::Opacity, to, now);
         return Ok(());
     }
