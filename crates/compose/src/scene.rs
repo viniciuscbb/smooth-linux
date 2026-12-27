@@ -1520,20 +1520,30 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                         shadow_a: (shadow_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
                         shadow_r: shadow_reach.max(0.0).round() as u16,
                     };
+                    let unscaled = (tf.sx - 1.0).abs() < 1e-3
+                        && (tf.sy - 1.0).abs() < 1e-3
+                        && tf.kx.abs() < 1e-4
+                        && tf.ky.abs() < 1e-4;
                     let mut cache_slot = n.glass_cache.borrow_mut();
-                    let exact_hit = cache_slot.as_ref().is_some_and(|c| c.key == key);
+                    let exact_hit = unscaled && cache_slot.as_ref().is_some_and(|c| c.key == key);
+                    // Only reuse cached glass across motion/scale when no screen-locked backdrop is
+                    // sampled (Solid mode). For Live/Wallpaper glass, sample at exact screen coords
+                    // while moving or scaling so the backdrop stays fixed behind the glass and never
+                    // jumps when the animation settles.
                     let motion_hit = !exact_hit
+                        && !sample_wall
                         && node_animating
                         && !shape_morphing
                         && cache_slot.as_ref().is_some_and(|c| c.key.same_surface(&key));
                     let needs_bake = !exact_hit && !motion_hit;
-                    if needs_bake && shape_morphing {
-                        // Fast zero-alloc single-pass morph path while width/height/radius are actively springing.
+                    let use_dynamic = needs_bake && (shape_morphing || (sample_wall && (node_animating || !unscaled)));
+                    if use_dynamic {
+                        // Fast zero-alloc single-pass screen-locked glass path during motion/scale/morph.
                         drop(cache_slot);
                         if has_shadow {
-                            let spread = *shadow_reach * 0.38;
+                            let spread = *shadow_reach * 0.40;
                             let dy = *shadow_reach * 0.18;
-                            let a = *shadow_alpha * op * 0.42;
+                            let a = *shadow_alpha * op * 0.36;
                             if let Some(sp) = icons::rounded_rect(-spread, -spread + dy, w + spread * 2.0, h + spread * 2.0, rad + spread * 0.7) {
                                 let mut paint = Paint::default();
                                 paint.set_color(sk_col(Color::BLACK.alpha(a)));
@@ -1567,7 +1577,7 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                                         rr,
                                         *tint_top,
                                         *tint_bot,
-                                        0.11,
+                                        0.12,
                                         *solid,
                                         op,
                                     );
@@ -2052,6 +2062,64 @@ mod tests {
         assert!(alpha_at(0) < 40, "top edge should be faded, got {}", alpha_at(0));
         assert_eq!(alpha_at(20), 255, "middle should stay opaque");
         assert!(alpha_at(39) < 40, "bottom edge should be faded, got {}", alpha_at(39));
+    }
+
+    #[test]
+    fn pop_in_backdrop_stays_screen_locked_without_jumping() {
+        let gfx = Gfx::new().expect("gfx");
+        let pal = Palette::new(false, smooth_shapes::color::rgb(0x3584e4), 0.5);
+        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.0, 1.0).expect("style");
+        let root = Visual::new();
+        let panel = Glass::new(&gfx, (1920.0, 1080.0)).expect("panel");
+        panel.style(&style, &pal).expect("style");
+        panel.set_anchor(0.5, 1.0).expect("anchor");
+        panel.show().expect("show");
+        panel.move_to(Shape { rect: rect(520.0, 320.0, 640.0, 620.0), radius: 22.0 }, None).expect("move");
+        root.add_top(&panel.root);
+
+        // Backdrop with a bright pink horizontal stripe strictly at screen Y = 720..760 (quarter-res Y = 180..190).
+        let (ww, wh) = (480u32, 270u32);
+        let mut wall_px = vec![0u8; (ww * wh * 4) as usize];
+        for y in 0..wh {
+            let px = if (180..190).contains(&y) {
+                [220u8, 80, 255, 255] // BGRA pink
+            } else {
+                [40u8, 40, 40, 255] // BGRA dark gray
+            };
+            for x in 0..ww {
+                let i = ((y * ww + x) * 4) as usize;
+                wall_px[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let wall = Bitmap::new(ww, wh, wall_px);
+
+        panel.pop_in((0.5, 1.0), Duration::from_millis(200)).expect("pop_in");
+        let t0 = Instant::now();
+        let region = (500, 300, 680, 660);
+        let mid_bgra = composite_region_bgra(&root, 1920, 1080, region, Some(&wall), &[], t0 + Duration::from_millis(40));
+        let end_bgra = composite_region_bgra(&root, 1920, 1080, region, Some(&wall), &[], t0 + Duration::from_secs(2));
+
+        // Find the screen Y with maximum pinkness (R + B - 2*G) along column x = 840 in both frames.
+        let peak_y = |buf: &[u8]| -> i32 {
+            let lx = (840 - region.0) as usize;
+            let mut best_y = 0i32;
+            let mut best_score = i32::MIN;
+            for ly in 100..600usize {
+                let i = (ly * region.2 as usize + lx) * 4;
+                let score = buf[i] as i32 + buf[i + 2] as i32 - 2 * buf[i + 1] as i32;
+                if score > best_score {
+                    best_score = score;
+                    best_y = region.1 + ly as i32;
+                }
+            }
+            best_y
+        };
+        let y_mid = peak_y(&mid_bgra);
+        let y_end = peak_y(&end_bgra);
+        assert!(
+            (y_mid - y_end).abs() <= 3,
+            "backdrop jumped vertically between pop_in (y={y_mid}) and settled (y={y_end})!"
+        );
     }
 
     #[test]
