@@ -550,7 +550,7 @@ impl App {
         }
         let live = self.live_glass() && self.visible && !self.game && self.screens.iter().any(|s| s.side != Side::Gone);
         if live && !self.waiting(Tick::Backdrop) {
-            self.after(Tick::Backdrop, 320);
+            self.after(Tick::Backdrop, 100);
         } else if !live {
             self.cancel(Tick::Backdrop);
         }
@@ -1016,7 +1016,7 @@ impl App {
             Msg::Windows(wins::Change::List) => {
                 self.after(Tick::Windows, 40);
                 if self.live_glass() {
-                    self.after(Tick::Backdrop, 60);
+                    self.after(Tick::Backdrop, 15);
                 }
             }
             Msg::Windows(wins::Change::Foreground) => {
@@ -1031,13 +1031,14 @@ impl App {
                     }
                 }
                 if self.live_glass() {
-                    self.after(Tick::Backdrop, 60);
+                    self.capture_backdrop(false);
+                    self.after(Tick::Backdrop, 45);
                 }
                 self.after(Tick::Look, 60);
             }
             Msg::Windows(wins::Change::Moved) => {
                 if self.live_glass() {
-                    self.after(Tick::Backdrop, 60);
+                    self.after(Tick::Backdrop, 16);
                 }
                 self.after(Tick::Look, 60);
             }
@@ -1286,27 +1287,24 @@ impl App {
         if !self.live_glass() || !self.visible || self.game {
             return;
         }
-        // Defer periodic live-backdrop refreshes while spring/keyframe animations are in flight
-        // (unless the initial live frame hasn't arrived yet) so GlassCache stays hot at 60–120 Hz.
-        let missing = self.screens.iter().any(|o| o.side != Side::Gone && o.needs_live_backdrop());
-        if !force && !missing && self.screens.iter().any(|o| o.animating(Instant::now())) {
-            self.after(Tick::Backdrop, 120);
-            return;
-        }
         let screens: Vec<_> = self
             .screens
             .iter()
             .filter_map(|s| {
-                (s.side != Side::Gone).then(|| (s.m.clone(), s.glass_regions()))
+                let active = s.side != Side::Gone
+                    || self.shown.panel.as_ref().is_some_and(|p| p.monitor == s.m.id)
+                    || self.shown.menu.as_ref().is_some_and(|m| m.monitor == s.m.id);
+                active.then(|| (s.m.clone(), s.glass_regions()))
             })
             .collect();
         if !screens.is_empty() {
             let _ = self.to.backdrop.send(BackdropCmd::Capture { screens, dark: self.st.pal.dark, force });
         }
-        self.after(Tick::Backdrop, 320);
+        self.after(Tick::Backdrop, 100);
     }
     pub fn restyle(&mut self) {
         let mode = self.backdrop_mode();
+        wins::LIVE_WATCH.store(mode == Backdrop::Live, Relaxed);
         for s in &mut self.screens {
             let wall = self.walls.get(&s.m.id).filter(|_| mode != Backdrop::Solid);
             let _ = s.restyle(&self.st, self.motion, mode, wall);
@@ -1645,7 +1643,7 @@ impl App {
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
                 if side != Side::Gone && self.live_glass() {
-                    self.after(Tick::Backdrop, 20);
+                    self.capture_backdrop(false);
                 }
             }
             if pointed {
@@ -1782,7 +1780,7 @@ impl App {
         }
         self.dirty |= topic::VIEW;
         if self.live_glass() {
-            self.after(Tick::Backdrop, 20);
+            self.capture_backdrop(false);
         }
         // A game can keep recentering the pointer until it loses foreground focus.
         let switcher = what == What::Switcher;
@@ -1809,7 +1807,7 @@ impl App {
         self.soft = true;
         self.dirty |= topic::VIEW;
         if self.live_glass() {
-            self.after(Tick::Backdrop, 20);
+            self.capture_backdrop(false);
         }
     }
     /// Have ready what a panel is going to show.
@@ -1922,7 +1920,7 @@ impl App {
         self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
         if self.live_glass() {
-            self.after(Tick::Backdrop, 20);
+            self.capture_backdrop(false);
         }
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {

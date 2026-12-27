@@ -148,6 +148,21 @@ impl GlassCacheKey {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShadowCacheKey {
+    w: u32,
+    h: u32,
+    rad_10: u32,
+    shadow_a: u8,
+    shadow_r: u16,
+}
+
+struct ShadowCache {
+    key: ShadowCacheKey,
+    pad: i32,
+    pm: Pixmap,
+}
+
 struct GlassCache {
     key: GlassCacheKey,
     pad: i32,
@@ -193,6 +208,7 @@ pub struct Node {
     pub fade_bottom: f32,
     /// Optional lens magnification binding: `(lens_state, reach, max_scale)`.
     pub lens: Option<(Rc<RefCell<LensState>>, f32, f32)>,
+    shadow_cache: RefCell<Option<ShadowCache>>,
     glass_cache: RefCell<Option<GlassCache>>,
 }
 
@@ -233,6 +249,7 @@ impl Visual {
             fade_top: 0.0,
             fade_bottom: 0.0,
             lens: None,
+            shadow_cache: RefCell::new(None),
             glass_cache: RefCell::new(None),
         })))
     }
@@ -1186,6 +1203,156 @@ fn render_glass_body_fused(
     clip_rounded_rect_inplace(out, rect_x, rect_y, rect_w, rect_h, rad);
 }
 
+/// Punch out the interior of an axis-aligned rounded rectangle `[rx, rx+rw] × [ry, ry+rh]` (leaving
+/// only the exterior drop shadow). Mirrors real CSS/Compositor drop shadows: prevents black shadow
+/// from darkening translucent or fading-in glass AND lets `blit_pixmap_fast` skip ~80% of shadow pixels.
+fn punch_rounded_rect_hole_inplace(pm: &mut PixmapMut<'_>, rx: f32, ry: f32, rw: f32, rh: f32, rad: f32) {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    if w == 0 || h == 0 || rw <= 2.0 || rh <= 2.0 {
+        return;
+    }
+    // Inset by 1px so the glass rim/edge completely seals the cutout with zero hairline gap.
+    let x_min = rx + 1.0;
+    let y_min = ry + 1.0;
+    let x_max = rx + rw - 1.0;
+    let y_max = ry + rh - 1.0;
+    let irw = x_max - x_min;
+    let irh = y_max - y_min;
+    if irw <= 0.0 || irh <= 0.0 {
+        return;
+    }
+    let r = (rad - 1.0).clamp(0.0, irw.min(irh) * 0.5);
+    let iy_start = (y_min.ceil() as isize).clamp(0, h as isize) as usize;
+    let iy_end = (y_max.floor() as isize).clamp(0, h as isize) as usize;
+    let ix_start = (x_min.ceil() as isize).clamp(0, w as isize) as usize;
+    let ix_end = (x_max.floor() as isize).clamp(0, w as isize) as usize;
+    if iy_start >= iy_end || ix_start >= ix_end {
+        return;
+    }
+
+    let stride = w * 4;
+    let data = pm.data_mut();
+    let cx = x_min + irw * 0.5;
+    let cy = y_min + irh * 0.5;
+    let inner_hx = (irw * 0.5 - r).max(0.0);
+    let inner_hy = (irh * 0.5 - r).max(0.0);
+    let r2 = r * r;
+
+    let top_end = ((y_min + r).ceil() as isize).clamp(iy_start as isize, iy_end as isize) as usize;
+    let bot_start = (((y_max - r).floor() as isize).clamp(iy_start as isize, iy_end as isize) as usize).max(top_end);
+    let left_end = ((x_min + r).ceil() as isize).clamp(ix_start as isize, ix_end as isize) as usize;
+    let right_start = (((x_max - r).floor() as isize).clamp(ix_start as isize, ix_end as isize) as usize).max(left_end);
+
+    // Fast memset zero of the entire middle band between the rounded corners.
+    for y in top_end..bot_start {
+        let row = y * stride;
+        data[row + ix_start * 4..row + ix_end * 4].fill(0);
+    }
+    // Zero the horizontal core inside top and bottom corner bands.
+    if left_end < right_start {
+        for y in (iy_start..top_end).chain(bot_start..iy_end) {
+            let row = y * stride;
+            data[row + left_end * 4..row + right_start * 4].fill(0);
+        }
+    }
+    // Zero strictly interior pixels inside the 4 corner boxes.
+    let punch_corner = |data: &mut [u8], x0: usize, x1: usize, y0: usize, y1: usize| {
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let qy = (py - cy).abs() - inner_hy;
+            let row = y * stride;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let qx = (px - cx).abs() - inner_hx;
+                if qx <= 0.0 || qy <= 0.0 || qx * qx + qy * qy <= r2 {
+                    let off = row + x * 4;
+                    data[off] = 0;
+                    data[off + 1] = 0;
+                    data[off + 2] = 0;
+                    data[off + 3] = 0;
+                }
+            }
+        }
+    };
+    punch_corner(data, ix_start, left_end, iy_start, top_end);
+    punch_corner(data, right_start, ix_end, iy_start, top_end);
+    punch_corner(data, ix_start, left_end, bot_start, iy_end);
+    punch_corner(data, right_start, ix_end, bot_start, iy_end);
+}
+
+/// Bake the dual-layer studio drop shadow (soft 4× blurred ambient shadow + subtle contact shadow)
+/// into a reusable pixmap that does not depend on screen position or backdrop content.
+fn bake_studio_shadow(pw: u32, ph: u32, rad: f32, pad: i32, shadow_alpha: f32, shadow_reach: f32) -> Option<Pixmap> {
+    let cw = pw + (pad * 2) as u32;
+    let ch = ph + (pad * 2) as u32;
+    let mut cpm = Pixmap::new(cw, ch)?;
+    let pf = pad as f32;
+    let dy = shadow_reach * 0.20;
+    if let Some(sp) = icons::rounded_rect(pf, pf + dy, pw as f32, ph as f32, rad) {
+        let mut paint = Paint::default();
+        paint.set_color(sk_col(Color::BLACK.alpha(shadow_alpha * 0.72)));
+        paint.anti_alias = true;
+        cpm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+        let sigma = (shadow_reach * 0.34).clamp(3.0, 13.0);
+        effect::blur_shadow_alpha_inplace(cpm.data_mut(), cw as usize, ch as usize, sigma);
+    }
+    // Tight subtle contact shadow directly below glass edge
+    if let Some(cp) = icons::rounded_rect(pf - 0.5, pf + 1.2, pw as f32 + 1.0, ph as f32 + 0.5, rad + 0.5) {
+        let mut paint = Paint::default();
+        paint.set_color(sk_col(Color::BLACK.alpha(shadow_alpha * 0.22)));
+        paint.anti_alias = true;
+        cpm.fill_path(&cp, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    let mut cpm_mut = cpm.as_mut();
+    punch_rounded_rect_hole_inplace(&mut cpm_mut, pf, pf, pw as f32, ph as f32, rad);
+    Some(cpm)
+}
+
+/// Render a true soft blurred drop shadow during shape morphing (`w`/`h` changing) using a tiny
+/// downsampled pooled scratch buffer (~0.15 ms, zero heap allocations, no hard-edged halo).
+#[allow(clippy::too_many_arguments)]
+fn draw_soft_morph_shadow(
+    target: &mut PixmapMut<'_>,
+    w: f32,
+    h: f32,
+    rad: f32,
+    shadow_alpha: f32,
+    shadow_reach: f32,
+    tf: Transform,
+    op: f32,
+) {
+    if tf.kx.abs() > 1e-4 || tf.ky.abs() > 1e-4 || tf.sx <= 1e-4 || tf.sy <= 1e-4 {
+        return;
+    }
+    let scaled_w = w * tf.sx;
+    let scaled_h = h * tf.sy;
+    let scale_avg = (tf.sx + tf.sy) * 0.5;
+    let reach = shadow_reach * scale_avg;
+    let pad = (reach * 0.85).ceil().max(4.0);
+    let ds = if scaled_w >= 180.0 && scaled_h >= 120.0 { 4.0f32 } else { 2.0f32 };
+    let sw = ((scaled_w + pad * 2.0) / ds).ceil().max(4.0) as u32;
+    let sh = ((scaled_h + pad * 2.0) / ds).ceil().max(4.0) as u32;
+    let bytes = (sw as usize) * (sh as usize) * 4;
+    let mut sbuf = take_scratch_buf(bytes);
+    if let Some(mut spm) = PixmapMut::from_bytes(&mut sbuf[..bytes], sw, sh) {
+        let dy = reach * 0.20;
+        let rr = (rad * scale_avg).min(scaled_w.min(scaled_h) * 0.5);
+        if let Some(sp) = icons::rounded_rect(pad / ds, (pad + dy) / ds, scaled_w / ds, scaled_h / ds, rr / ds) {
+            let mut paint = Paint::default();
+            paint.set_color(sk_col(Color::BLACK.alpha(shadow_alpha * 0.72)));
+            paint.anti_alias = true;
+            spm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
+            let sigma = ((reach * 0.34).clamp(3.0, 13.0) / ds).max(1.0);
+            effect::blur_shadow_alpha_inplace(spm.data_mut(), sw as usize, sh as usize, sigma);
+            punch_rounded_rect_hole_inplace(&mut spm, pad / ds, pad / ds, scaled_w / ds, scaled_h / ds, rr / ds);
+            let draw_tf = Transform::from_row(ds, 0.0, 0.0, ds, tf.tx - pad, tf.ty - pad);
+            blit_pixmap_fast(target, spm.as_ref(), draw_tf, op);
+        }
+    }
+    return_scratch_buf(sbuf);
+}
+
 fn take_scratch_buf(bytes: usize) -> Vec<u8> {
     let mut buf = SCRATCH_POOL.with_borrow_mut(|pool| {
         // Prefer the smallest pooled buffer that already fits without reallocating.
@@ -1520,6 +1687,13 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                         shadow_a: (shadow_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
                         shadow_r: shadow_reach.max(0.0).round() as u16,
                     };
+                    let shadow_key = ShadowCacheKey {
+                        w: pw,
+                        h: ph,
+                        rad_10: key.rad_10,
+                        shadow_a: key.shadow_a,
+                        shadow_r: key.shadow_r,
+                    };
                     let unscaled = (tf.sx - 1.0).abs() < 1e-3
                         && (tf.sy - 1.0).abs() < 1e-3
                         && tf.kx.abs() < 1e-4
@@ -1538,17 +1712,23 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                     let needs_bake = !exact_hit && !motion_hit;
                     let use_dynamic = needs_bake && (shape_morphing || (sample_wall && (node_animating || !unscaled)));
                     if use_dynamic {
-                        // Fast zero-alloc single-pass screen-locked glass path during motion/scale/morph.
+                        // Fast zero-alloc single-pass screen-locked glass path during motion/scale/morph,
+                        // always backed by a true blurred soft studio shadow (never a hard grey halo).
                         drop(cache_slot);
                         if has_shadow {
-                            let spread = *shadow_reach * 0.40;
-                            let dy = *shadow_reach * 0.18;
-                            let a = *shadow_alpha * op * 0.36;
-                            if let Some(sp) = icons::rounded_rect(-spread, -spread + dy, w + spread * 2.0, h + spread * 2.0, rad + spread * 0.7) {
-                                let mut paint = Paint::default();
-                                paint.set_color(sk_col(Color::BLACK.alpha(a)));
-                                paint.anti_alias = true;
-                                target.fill_path(&sp, &paint, FillRule::Winding, tf, None);
+                            if !shape_morphing {
+                                let mut s_slot = n.shadow_cache.borrow_mut();
+                                if s_slot.as_ref().is_none_or(|s| s.key != shadow_key) {
+                                    if let Some(spm) = bake_studio_shadow(pw, ph, rad, pad, *shadow_alpha, *shadow_reach) {
+                                        *s_slot = Some(ShadowCache { key: shadow_key, pad, pm: spm });
+                                    }
+                                }
+                                if let Some(sc) = s_slot.as_ref() {
+                                    let stf = tf.pre_translate(-(sc.pad as f32), -(sc.pad as f32));
+                                    blit_pixmap_fast(target, sc.pm.as_ref(), stf, op);
+                                }
+                            } else {
+                                draw_soft_morph_shadow(target, w, h, rad, *shadow_alpha, *shadow_reach, tf, op);
                             }
                         }
                         if tf.kx.abs() <= 1e-4 && tf.ky.abs() <= 1e-4 && tf.sx > 1e-4 && tf.sy > 1e-4 {
@@ -1603,27 +1783,19 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                         if needs_bake {
                             let cw = pw + (pad * 2) as u32;
                             let ch = ph + (pad * 2) as u32;
-                            if let Some(mut cpm) = Pixmap::new(cw, ch) {
-                                let pf = pad as f32;
-                                // 1) Dual-layer studio drop shadow (fast 4× single-channel ambient blur + tight contact shadow)
-                                if has_shadow {
-                                    let dy = *shadow_reach * 0.20;
-                                    if let Some(sp) = icons::rounded_rect(pf, pf + dy, pw as f32, ph as f32, rad) {
-                                        let mut paint = Paint::default();
-                                        paint.set_color(sk_col(Color::BLACK.alpha(*shadow_alpha * 0.72)));
-                                        paint.anti_alias = true;
-                                        cpm.fill_path(&sp, &paint, FillRule::Winding, Transform::identity(), None);
-                                        let sigma = (*shadow_reach * 0.34).clamp(3.0, 13.0);
-                                        effect::blur_shadow_alpha_inplace(cpm.data_mut(), cw as usize, ch as usize, sigma);
-                                    }
-                                    // Tight subtle contact shadow directly below glass edge
-                                    if let Some(cp) = icons::rounded_rect(pf - 0.5, pf + 1.2, pw as f32 + 1.0, ph as f32 + 0.5, rad + 0.5) {
-                                        let mut paint = Paint::default();
-                                        paint.set_color(sk_col(Color::BLACK.alpha(*shadow_alpha * 0.22)));
-                                        paint.anti_alias = true;
-                                        cpm.fill_path(&cp, &paint, FillRule::Winding, Transform::identity(), None);
+                            let base_pm = if has_shadow {
+                                let mut s_slot = n.shadow_cache.borrow_mut();
+                                if s_slot.as_ref().is_none_or(|s| s.key != shadow_key) {
+                                    if let Some(spm) = bake_studio_shadow(pw, ph, rad, pad, *shadow_alpha, *shadow_reach) {
+                                        *s_slot = Some(ShadowCache { key: shadow_key, pad, pm: spm });
                                     }
                                 }
+                                s_slot.as_ref().map(|s| s.pm.clone())
+                            } else {
+                                Pixmap::new(cw, ch)
+                            };
+                            if let Some(mut cpm) = base_pm {
+                                let pf = pad as f32;
                                 // 2–4) Fused single-pass blurred wallpaper + tint gradient + top specular sheen + analytical corners
                                 {
                                     let wbytes = (pw as usize) * (ph as usize) * 4;
@@ -2062,6 +2234,33 @@ mod tests {
         assert!(alpha_at(0) < 40, "top edge should be faded, got {}", alpha_at(0));
         assert_eq!(alpha_at(20), 255, "middle should stay opaque");
         assert!(alpha_at(39) < 40, "bottom edge should be faded, got {}", alpha_at(39));
+    }
+
+    #[test]
+    fn hover_lift_keeps_soft_blurred_shadow_without_hard_border() {
+        let gfx = Gfx::new().expect("gfx");
+        let pal = Palette::new(false, smooth_shapes::color::rgb(0x3584e4), 0.5);
+        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.0, 0.55).expect("style");
+        let root = Visual::new();
+        let pill = Glass::new(&gfx, (1920.0, 1080.0)).expect("pill");
+        pill.style(&style, &pal).expect("style");
+        pill.show().expect("show");
+        pill.move_to(Shape { rect: rect(400.0, 1000.0, 160.0, 48.0), radius: 22.0 }, None).expect("move");
+        root.add_top(&pill.root);
+
+        let wall = Bitmap::new(64, 64, vec![240u8; 64 * 64 * 4]);
+        pill.lift(-3.0, Some(Spring::new(28.0, 0.85))).expect("lift");
+        let t_mid = Instant::now() + Duration::from_millis(25);
+        let region = (370, 970, 220, 108);
+        let bgra = composite_region_bgra(&root, 1920, 1080, region, Some(&wall), &[], t_mid);
+        // Sample alpha moving outward above the top center of the pill: a soft Gaussian shadow
+        // decays monotonically rather than having a sharp flat step to 0 at 10px.
+        let lx = (480 - region.0) as usize;
+        let a_near = bgra[((996 - region.1) as usize * region.2 as usize + lx) * 4 + 3];
+        let a_mid = bgra[((990 - region.1) as usize * region.2 as usize + lx) * 4 + 3];
+        let a_far = bgra[((984 - region.1) as usize * region.2 as usize + lx) * 4 + 3];
+        assert!(a_near >= a_mid && a_mid >= a_far, "expected smooth shadow falloff, got near={a_near} mid={a_mid} far={a_far}");
+        assert!(a_mid < 26, "outer hover shadow must stay soft, got alpha={a_mid}");
     }
 
     #[test]

@@ -254,6 +254,7 @@ pub fn front(h: isize) {
 pub fn let_forward() {}
 
 pub static FOLLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static LIVE_WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn pid(h: isize) -> u32 {
     if h == 0 {
@@ -451,7 +452,9 @@ pub fn watch(post: Post<Change>) {
     crate::util::thread("wins-watch", move || {
         let Some((conn, root)) = connect() else { return };
         let client_list = atom(&conn, b"_NET_CLIENT_LIST").unwrap_or(0);
+        let client_stack = atom(&conn, b"_NET_CLIENT_LIST_STACKING").unwrap_or(0);
         let active_win = atom(&conn, b"_NET_ACTIVE_WINDOW").unwrap_or(0);
+        let cur_desktop = atom(&conn, b"_NET_CURRENT_DESKTOP").unwrap_or(0);
         let _ = conn.change_window_attributes(
             root,
             &xproto::ChangeWindowAttributesAux::new()
@@ -461,13 +464,16 @@ pub fn watch(post: Post<Change>) {
         while let Ok(ev) = conn.wait_for_event() {
             match ev {
                 x11rb::protocol::Event::PropertyNotify(p) if p.state == Property::NEW_VALUE => {
-                    if p.atom == client_list {
+                    if p.atom == client_list || p.atom == client_stack {
                         post(Change::List);
-                    } else if p.atom == active_win {
+                    } else if p.atom == active_win || p.atom == cur_desktop {
                         post(Change::Foreground);
                     }
                 }
-                x11rb::protocol::Event::ConfigureNotify(_) if FOLLOW.load(std::sync::atomic::Ordering::Relaxed) => {
+                x11rb::protocol::Event::ConfigureNotify(_)
+                    if FOLLOW.load(std::sync::atomic::Ordering::Relaxed)
+                        || LIVE_WATCH.load(std::sync::atomic::Ordering::Relaxed) =>
+                {
                     post(Change::Moved);
                 }
                 _ => {}

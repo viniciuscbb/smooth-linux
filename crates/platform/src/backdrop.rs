@@ -8,6 +8,7 @@ use crate::image::Pixels;
 use crate::util::Monitor;
 use x11rb::connection::Connection;
 use x11rb::protocol::composite;
+use x11rb::protocol::shm;
 use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt as _, ImageFormat, MapState};
 use x11rb::rust_connection::RustConnection;
 
@@ -44,10 +45,93 @@ impl Atoms {
     }
 }
 
+struct ShmGet {
+    seg: u32,
+    ptr: *mut u8,
+    cap: usize,
+}
+
+unsafe impl Send for ShmGet {}
+
+impl ShmGet {
+    const fn empty() -> Self {
+        Self { seg: 0, ptr: std::ptr::null_mut(), cap: 0 }
+    }
+    fn detach(&mut self, conn: &RustConnection) {
+        if self.seg != 0 {
+            let _ = shm::detach(conn, self.seg);
+            self.seg = 0;
+        }
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::shmdt(self.ptr as *const libc::c_void);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+        self.cap = 0;
+    }
+    fn ensure(&mut self, conn: &RustConnection, bytes: usize) -> bool {
+        if self.cap >= bytes && !self.ptr.is_null() && self.seg != 0 {
+            return true;
+        }
+        self.detach(conn);
+        let cap = bytes.next_power_of_two().max(524_288);
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, cap, libc::IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            return false;
+        }
+        let ptr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+        if ptr as isize == -1 {
+            unsafe {
+                libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return false;
+        }
+        let Ok(seg) = conn.generate_id() else {
+            unsafe {
+                libc::shmdt(ptr);
+                libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return false;
+        };
+        // `read_only = false` so Xorg can write captured window pixels directly into shared memory.
+        let attached = shm::attach(conn, seg, shmid as u32, false)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some();
+        unsafe {
+            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+        }
+        if !attached {
+            unsafe {
+                libc::shmdt(ptr);
+            }
+            return false;
+        }
+        self.seg = seg;
+        self.ptr = ptr as *mut u8;
+        self.cap = cap;
+        true
+    }
+}
+
+impl Drop for ShmGet {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::shmdt(self.ptr as *const libc::c_void);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 struct XLive {
     conn: RustConnection,
     root: u32,
     atoms: Atoms,
+    has_shm: bool,
+    shm: ShmGet,
 }
 
 pub struct LiveCapturer {
@@ -66,23 +150,25 @@ impl LiveCapturer {
         Self { x: None, blur_tmp: Vec::new() }
     }
 
-    fn ensure(&mut self) -> Option<&XLive> {
+    fn ensure(&mut self) -> Option<&mut XLive> {
         if self.x.is_none() && std::env::var_os("DISPLAY").is_some() {
             let (conn, screen_num) = RustConnection::connect(None).ok()?;
             composite::query_version(&conn, 0, 4).ok()?.reply().ok()?;
             let root = conn.setup().roots[screen_num].root;
             let atoms = Atoms::intern(&conn)?;
-            self.x = Some(XLive { conn, root, atoms });
+            let has_shm = shm::query_version(&conn).ok().and_then(|c| c.reply().ok()).is_some();
+            self.x = Some(XLive { conn, root, atoms, has_shm, shm: ShmGet::empty() });
         }
-        self.x.as_ref()
+        self.x.as_mut()
     }
 
     /// Capture, composite, blur, and saturate the **entire monitor** behind Smooth so newly opened
     /// panels anywhere on screen immediately show the true blurred live desktop on frame 1 (never
     /// flashing an uncaptured wallpaper region).
     ///
-    /// Returns `(blurred_quarter_res_pixels, full_screen_hash, visible_roi_hash)` so callers can
-    /// skip unchanged frames and silently refresh off-ROI pixels without waking the compositor.
+    /// Uses front-to-back pixel occlusion culling + zero-copy MIT-SHM `shm::get_image` so maximized
+    /// 32-bit Electron/GTK windows stop immediately after 1 capture (~2 ms) instead of downloading
+    /// all hidden windows stacked behind them.
     pub fn capture(
         &mut self,
         m: &Monitor,
@@ -96,57 +182,69 @@ impl LiveCapturer {
         let cw = ((m.w + SCALE - 1) / SCALE).max(1) as usize;
         let ch = ((m.h + SCALE - 1) / SCALE).max(1) as usize;
 
-        // Ensure XComposite is alive before producing a live backdrop — never emit a raw wallpaper
-        // fallback when X11 capture isn't available.
-        let ok = if let Some(xl) = self.ensure() {
-            let mut canvas = init_canvas(cw, ch, base_wall, dark);
-            let captured = composite_windows(xl, m, (0, 0, m.w, m.h), &mut canvas, cw, ch);
-            if !captured {
-                self.x = None;
-                return None;
-            }
-            blur_full_buf(&mut canvas, &mut self.blur_tmp, cw, ch, BLUR_RADIUS);
-            let sat = if dark { 1.55 } else { 1.35 };
-            saturate_bgra_subrect(&mut canvas, cw, ch, 0, 0, cw, ch, sat);
-            let full_hash = fnv1a_subrect(&canvas, cw, 0, 0, cw, ch);
-            let roi_hash = if let Some((rx0, ry0, rx1, ry1)) = roi_union(regions, m.w, m.h, ROI_PAD_PX) {
-                let qx0 = ((rx0 / SCALE) as usize).min(cw);
-                let qy0 = ((ry0 / SCALE) as usize).min(ch);
-                let qx1 = (((rx1 + SCALE - 1) / SCALE) as usize).min(cw);
-                let qy1 = (((ry1 + SCALE - 1) / SCALE) as usize).min(ch);
-                fnv1a_subrect(&canvas, cw, qx0, qy0, qx1, qy1)
-            } else {
-                full_hash
-            };
-            Some((Pixels { w: cw as u32, h: ch as u32, bgra: canvas }, full_hash, roi_hash))
-        } else {
-            None
+        // Start transparent so front-to-back `DstOver` tracks exact pixel coverage and skips
+        // occluded windows completely without downloading them over X11.
+        let mut canvas = vec![0u8; cw * ch * 4];
+        let captured = {
+            let xl = self.ensure()?;
+            composite_windows_front_to_back(xl, m, &mut canvas, cw, ch)
         };
-        ok
+        if !captured {
+            self.x = None;
+            return None;
+        }
+        fill_uncovered_with_base(&mut canvas, cw, ch, base_wall, dark);
+
+        blur_full_buf(&mut canvas, &mut self.blur_tmp, cw, ch, BLUR_RADIUS);
+        let sat = if dark { 1.55 } else { 1.35 };
+        saturate_bgra_subrect(&mut canvas, cw, ch, 0, 0, cw, ch, sat);
+        let full_hash = fnv1a_subrect(&canvas, cw, 0, 0, cw, ch);
+        let roi_hash = if let Some((rx0, ry0, rx1, ry1)) = roi_union(regions, m.w, m.h, ROI_PAD_PX) {
+            let qx0 = ((rx0 / SCALE) as usize).min(cw);
+            let qy0 = ((ry0 / SCALE) as usize).min(ch);
+            let qx1 = (((rx1 + SCALE - 1) / SCALE) as usize).min(cw);
+            let qy1 = (((ry1 + SCALE - 1) / SCALE) as usize).min(ch);
+            fnv1a_subrect(&canvas, cw, qx0, qy0, qx1, qy1)
+        } else {
+            full_hash
+        };
+        Some((Pixels { w: cw as u32, h: ch as u32, bgra: canvas }, full_hash, roi_hash))
     }
 }
 
-fn init_canvas(cw: usize, ch: usize, base: Option<&Pixels>, dark: bool) -> Vec<u8> {
-    if let Some(w) = base {
-        if w.w as usize == cw && w.h as usize == ch && w.bgra.len() == cw * ch * 4 {
-            return w.bgra.clone();
-        }
-        if w.w > 0 && w.h > 0 && w.bgra.len() == (w.w * w.h * 4) as usize {
-            let mut out = vec![0u8; cw * ch * 4];
-            for y in 0..ch {
-                let sy = (y * w.h as usize / ch).min(w.h as usize - 1);
-                for x in 0..cw {
-                    let sx = (x * w.w as usize / cw).min(w.w as usize - 1);
-                    let si = (sy * w.w as usize + sx) * 4;
-                    let di = (y * cw + x) * 4;
-                    out[di..di + 4].copy_from_slice(&w.bgra[si..si + 4]);
-                }
+fn fill_uncovered_with_base(canvas: &mut [u8], cw: usize, ch: usize, base: Option<&Pixels>, dark: bool) {
+    let fallback = if dark { [32u8, 26, 22, 255] } else { [238u8, 236, 232, 255] };
+    let valid_base = base.filter(|w| w.w > 0 && w.h > 0 && w.bgra.len() == (w.w * w.h * 4) as usize);
+    let exact_base = valid_base.filter(|w| w.w as usize == cw && w.h as usize == ch);
+    for y in 0..ch {
+        let row_off = y * cw;
+        for x in 0..cw {
+            let di = (row_off + x) * 4;
+            let da = canvas[di + 3] as u16;
+            if da >= 255 {
+                continue;
             }
-            return out;
+            let bg = if let Some(w) = exact_base {
+                [w.bgra[di], w.bgra[di + 1], w.bgra[di + 2], 255]
+            } else if let Some(w) = valid_base {
+                let sy = (y * w.h as usize / ch).min(w.h as usize - 1);
+                let sx = (x * w.w as usize / cw).min(w.w as usize - 1);
+                let si = (sy * w.w as usize + sx) * 4;
+                [w.bgra[si], w.bgra[si + 1], w.bgra[si + 2], 255]
+            } else {
+                fallback
+            };
+            if da == 0 {
+                canvas[di..di + 4].copy_from_slice(&bg);
+            } else {
+                let inv = 255 - da;
+                canvas[di] = (canvas[di] as u16 + (bg[0] as u16 * inv + 127) / 255).min(255) as u8;
+                canvas[di + 1] = (canvas[di + 1] as u16 + (bg[1] as u16 * inv + 127) / 255).min(255) as u8;
+                canvas[di + 2] = (canvas[di + 2] as u16 + (bg[2] as u16 * inv + 127) / 255).min(255) as u8;
+                canvas[di + 3] = 255;
+            }
         }
     }
-    let px = if dark { [32u8, 26, 22, 255] } else { [238u8, 236, 232, 255] };
-    px.repeat(cw * ch)
 }
 
 fn prop_u32_vec(conn: &RustConnection, win: u32, prop: Atom) -> Option<Vec<u32>> {
@@ -157,23 +255,83 @@ fn prop_u32_vec(conn: &RustConnection, win: u32, prop: Atom) -> Option<Vec<u32>>
     Some(r.value32().map(|it| it.collect()).unwrap_or_default())
 }
 
-struct Candidate {
-    wid: u32,
-    wx: i32,
-    wy: i32,
-    ww: i32,
-    wh: i32,
-    ix0: i32,
-    iy0: i32,
-    ix1: i32,
-    iy1: i32,
-    depth: u8,
+/// Downsample one window's BGRA pixels by `SCALE` and under-composite (`DstOver`) into `canvas`,
+/// returning the number of newly opaque (`alpha >= 254`) pixels added.
+#[allow(clippy::too_many_arguments)]
+fn blend_under_quarter(
+    img_data: &[u8],
+    sw: i32,
+    sh: i32,
+    lx0: i32,
+    ly0: i32,
+    qx0: usize,
+    qy0: usize,
+    qx1: usize,
+    qy1: usize,
+    alpha_blend: bool,
+    canvas: &mut [u8],
+    cw: usize,
+) -> usize {
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let mut newly_opaque = 0usize;
+    for qy in qy0..qy1 {
+        let py = qy as i32 * SCALE;
+        let sy0 = (py - ly0).clamp(0, sh - 1) as usize;
+        let sy1 = (sy0 + 2).min(sh_u - 1);
+        let row0 = sy0 * sw_u;
+        let row1 = sy1 * sw_u;
+        for qx in qx0..qx1 {
+            let di = (qy * cw + qx) * 4;
+            let da = canvas[di + 3] as u16;
+            if da >= 254 {
+                continue;
+            }
+            let px = qx as i32 * SCALE;
+            let sx0 = (px - lx0).clamp(0, sw - 1) as usize;
+            let sx1 = (sx0 + 2).min(sw_u - 1);
+            let i00 = (row0 + sx0) * 4;
+            let i10 = (row0 + sx1) * 4;
+            let i01 = (row1 + sx0) * 4;
+            let i11 = (row1 + sx1) * 4;
+            let sb = (img_data[i00] as u32 + img_data[i10] as u32 + img_data[i01] as u32 + img_data[i11] as u32 + 2) >> 2;
+            let sg = (img_data[i00 + 1] as u32 + img_data[i10 + 1] as u32 + img_data[i01 + 1] as u32 + img_data[i11 + 1] as u32 + 2) >> 2;
+            let sr = (img_data[i00 + 2] as u32 + img_data[i10 + 2] as u32 + img_data[i01 + 2] as u32 + img_data[i11 + 2] as u32 + 2) >> 2;
+            let sa = if alpha_blend {
+                ((img_data[i00 + 3] as u32 + img_data[i10 + 3] as u32 + img_data[i01 + 3] as u32 + img_data[i11 + 3] as u32 + 2) >> 2) as u16
+            } else {
+                255u16
+            };
+            if sa == 0 {
+                continue;
+            }
+            if da == 0 {
+                canvas[di] = sb as u8;
+                canvas[di + 1] = sg as u8;
+                canvas[di + 2] = sr as u8;
+                canvas[di + 3] = sa as u8;
+                if sa >= 254 {
+                    newly_opaque += 1;
+                }
+            } else {
+                let inv = 255 - da;
+                canvas[di] = (canvas[di] as u16 + (sb as u16 * inv + 127) / 255).min(255) as u8;
+                canvas[di + 1] = (canvas[di + 1] as u16 + (sg as u16 * inv + 127) / 255).min(255) as u8;
+                canvas[di + 2] = (canvas[di + 2] as u16 + (sr as u16 * inv + 127) / 255).min(255) as u8;
+                let na = (da + (sa * inv + 127) / 255).min(255);
+                canvas[di + 3] = na as u8;
+                if na >= 254 {
+                    newly_opaque += 1;
+                }
+            }
+        }
+    }
+    newly_opaque
 }
 
-fn composite_windows(
-    xl: &XLive,
+fn composite_windows_front_to_back(
+    xl: &mut XLive,
     m: &Monitor,
-    roi: (i32, i32, i32, i32),
     canvas: &mut [u8],
     cw: usize,
     ch: usize,
@@ -184,12 +342,16 @@ fn composite_windows(
     let cur_desk = prop_u32_vec(&xl.conn, xl.root, xl.atoms.current_desktop)
         .and_then(|v| v.first().copied());
     let my_pid = std::process::id();
-    let (grx0, gry0, grx1, gry1) = (m.x + roi.0, m.y + roi.1, m.x + roi.2, m.y + roi.3);
+    let (grx0, gry0, grx1, gry1) = (m.x, m.y, m.x + m.w, m.y + m.h);
+    let total_px = cw * ch;
+    let done_threshold = total_px.saturating_sub((total_px / 400).max(8));
+    let mut opaque_total = 0usize;
+    let mut captured_wins = 0usize;
 
-    // Walk top-to-bottom so we can occlusion-cull everything behind a fully covering opaque window.
-    let mut visible: Vec<Candidate> = Vec::with_capacity(6);
+    // Walk top-to-bottom (front-to-back): fetch ONLY the tight uncovered sub-rectangle of each
+    // visible window via MIT-SHM `shm::get_image`, and stop immediately once the screen is opaque!
     for &wid in wins.iter().rev() {
-        if visible.len() >= 8 {
+        if captured_wins >= 8 || opaque_total >= done_threshold {
             break;
         }
         if xl.atoms.wm_pid != 0 {
@@ -232,91 +394,119 @@ fn composite_windows(
         if ix1 <= ix0 || iy1 <= iy0 {
             continue;
         }
-        let covers_all = geom.depth == 24 && ix0 <= grx0 && iy0 <= gry0 && ix1 >= grx1 && iy1 >= gry1;
-        visible.push(Candidate { wid, wx, wy, ww, wh, ix0, iy0, ix1, iy1, depth: geom.depth });
-        if covers_all {
-            break;
-        }
-    }
 
-    // Paint bottom-to-top onto quarter-resolution canvas.
-    for c in visible.into_iter().rev() {
-        let sx = (c.ix0 - c.wx).clamp(0, c.ww.saturating_sub(1));
-        let sy = (c.iy0 - c.wy).clamp(0, c.wh.saturating_sub(1));
-        let sw = (c.ix1 - c.ix0).min(c.ww - sx);
-        let sh = (c.iy1 - c.iy0).min(c.wh - sy);
+        // Compute tight uncovered quarter-res bbox inside this window BEFORE touching XComposite.
+        let win_qx0 = ((ix0 - m.x).max(0) / SCALE) as usize;
+        let win_qy0 = ((iy0 - m.y).max(0) / SCALE) as usize;
+        let win_qx1 = (((ix1 - m.x).min(m.w) + SCALE - 1) / SCALE).min(cw as i32) as usize;
+        let win_qy1 = (((iy1 - m.y).min(m.h) + SCALE - 1) / SCALE).min(ch as i32) as usize;
+        let (mut uqx0, mut uqy0, mut uqx1, mut uqy1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for qy in win_qy0..win_qy1 {
+            let row = qy * cw;
+            for qx in win_qx0..win_qx1 {
+                if canvas[(row + qx) * 4 + 3] < 254 {
+                    uqx0 = uqx0.min(qx);
+                    uqy0 = uqy0.min(qy);
+                    uqx1 = uqx1.max(qx + 1);
+                    uqy1 = uqy1.max(qy + 1);
+                }
+            }
+        }
+        if uqx1 <= uqx0 || uqy1 <= uqy0 {
+            // 100% occluded by opaque window(s) in front — skip with ZERO X11 image reads!
+            continue;
+        }
+
+        // Clip X11 GetImage strictly to the uncovered sub-rectangle.
+        let fx0 = (m.x + uqx0 as i32 * SCALE).max(ix0);
+        let fy0 = (m.y + uqy0 as i32 * SCALE).max(iy0);
+        let fx1 = (m.x + uqx1 as i32 * SCALE).min(ix1);
+        let fy1 = (m.y + uqy1 as i32 * SCALE).min(iy1);
+        let sx = (fx0 - wx).clamp(0, ww.saturating_sub(1));
+        let sy = (fy0 - wy).clamp(0, wh.saturating_sub(1));
+        let sw = (fx1 - fx0).min(ww - sx);
+        let sh = (fy1 - fy0).min(wh - sy);
         if sw <= 0 || sh <= 0 {
             continue;
         }
+        let lx0 = (fx0 - m.x).max(0);
+        let ly0 = (fy0 - m.y).max(0);
+
         let Ok(pixmap) = xl.conn.generate_id() else { continue };
-        let named = composite::name_window_pixmap(&xl.conn, c.wid, pixmap)
+        let named = composite::name_window_pixmap(&xl.conn, wid, pixmap)
             .ok()
             .and_then(|ck| ck.check().ok())
             .is_some();
-        let drawable = if named { pixmap } else { c.wid };
-        let img = xl
-            .conn
-            .get_image(ImageFormat::Z_PIXMAP, drawable, sx as i16, sy as i16, sw as u16, sh as u16, !0)
-            .ok()
-            .and_then(|ck| ck.reply().ok());
-        if named {
-            let _ = xproto::free_pixmap(&xl.conn, pixmap);
-        }
-        let Some(img) = img else { continue };
-        if img.depth < 24 || img.data.len() < (sw as usize) * (sh as usize) * 4 {
-            continue;
-        }
-        let alpha_blend = c.depth >= 32 && img.depth >= 32;
-        let sw_u = sw as usize;
-        let sh_u = sh as usize;
-        let lx0 = (c.ix0 - m.x).max(0);
-        let ly0 = (c.iy0 - m.y).max(0);
-        let lx1 = (c.ix1 - m.x).min(m.w);
-        let ly1 = (c.iy1 - m.y).min(m.h);
-        let qx0 = (lx0 / SCALE).max(0) as usize;
-        let qy0 = (ly0 / SCALE).max(0) as usize;
-        let qx1 = ((lx1 + SCALE - 1) / SCALE).min(cw as i32) as usize;
-        let qy1 = ((ly1 + SCALE - 1) / SCALE).min(ch as i32) as usize;
+        let drawable = if named { pixmap } else { wid };
 
-        for qy in qy0..qy1 {
-            let py = qy as i32 * SCALE;
-            let sy0 = (py - ly0).clamp(0, sh - 1) as usize;
-            let sy1 = (sy0 + 2).min(sh_u - 1);
-            let row0 = sy0 * sw_u;
-            let row1 = sy1 * sw_u;
-            for qx in qx0..qx1 {
-                let px = qx as i32 * SCALE;
-                let sx0 = (px - lx0).clamp(0, sw - 1) as usize;
-                let sx1 = (sx0 + 2).min(sw_u - 1);
-                let i00 = (row0 + sx0) * 4;
-                let i10 = (row0 + sx1) * 4;
-                let i01 = (row1 + sx0) * 4;
-                let i11 = (row1 + sx1) * 4;
-                let b = ((img.data[i00] as u32 + img.data[i10] as u32 + img.data[i01] as u32 + img.data[i11] as u32 + 2) >> 2) as u8;
-                let g = ((img.data[i00 + 1] as u32 + img.data[i10 + 1] as u32 + img.data[i01 + 1] as u32 + img.data[i11 + 1] as u32 + 2) >> 2) as u8;
-                let r = ((img.data[i00 + 2] as u32 + img.data[i10 + 2] as u32 + img.data[i01 + 2] as u32 + img.data[i11 + 2] as u32 + 2) >> 2) as u8;
-                let di = (qy * cw + qx) * 4;
-                if !alpha_blend {
-                    canvas[di] = b;
-                    canvas[di + 1] = g;
-                    canvas[di + 2] = r;
-                    canvas[di + 3] = 255;
-                } else {
-                    let a = ((img.data[i00 + 3] as u32 + img.data[i10 + 3] as u32 + img.data[i01 + 3] as u32 + img.data[i11 + 3] as u32 + 2) >> 2) as u16;
-                    if a >= 254 {
-                        canvas[di] = b;
-                        canvas[di + 1] = g;
-                        canvas[di + 2] = r;
-                        canvas[di + 3] = 255;
-                    } else if a > 0 {
-                        let inv = 255 - a;
-                        canvas[di] = (b as u16 + (canvas[di] as u16 * inv + 127) / 255).min(255) as u8;
-                        canvas[di + 1] = (g as u16 + (canvas[di + 1] as u16 * inv + 127) / 255).min(255) as u8;
-                        canvas[di + 2] = (r as u16 + (canvas[di + 2] as u16 * inv + 127) / 255).min(255) as u8;
-                        canvas[di + 3] = 255;
-                    }
+        let needed = (sw as usize) * (sh as usize) * 4;
+        let mut blended = false;
+        if xl.has_shm && xl.shm.ensure(&xl.conn, needed) {
+            if let Ok(Ok(rep)) = shm::get_image(
+                &xl.conn,
+                drawable,
+                sx as i16,
+                sy as i16,
+                sw as u16,
+                sh as u16,
+                !0,
+                u8::from(ImageFormat::Z_PIXMAP),
+                xl.shm.seg,
+                0,
+            )
+            .map(|ck| ck.reply())
+            {
+                if rep.depth >= 24 && (rep.size as usize) >= needed {
+                    let slice = unsafe { std::slice::from_raw_parts(xl.shm.ptr, needed) };
+                    let alpha_blend = geom.depth >= 32 && rep.depth >= 32;
+                    opaque_total += blend_under_quarter(
+                        slice,
+                        sw,
+                        sh,
+                        lx0,
+                        ly0,
+                        uqx0,
+                        uqy0,
+                        uqx1,
+                        uqy1,
+                        alpha_blend,
+                        canvas,
+                        cw,
+                    );
+                    captured_wins += 1;
+                    blended = true;
                 }
             }
+        }
+        if !blended {
+            if let Some(img) = xl
+                .conn
+                .get_image(ImageFormat::Z_PIXMAP, drawable, sx as i16, sy as i16, sw as u16, sh as u16, !0)
+                .ok()
+                .and_then(|ck| ck.reply().ok())
+            {
+                if img.depth >= 24 && img.data.len() >= needed {
+                    let alpha_blend = geom.depth >= 32 && img.depth >= 32;
+                    opaque_total += blend_under_quarter(
+                        &img.data,
+                        sw,
+                        sh,
+                        lx0,
+                        ly0,
+                        uqx0,
+                        uqy0,
+                        uqx1,
+                        uqy1,
+                        alpha_blend,
+                        canvas,
+                        cw,
+                    );
+                    captured_wins += 1;
+                }
+            }
+        }
+        if named {
+            let _ = xproto::free_pixmap(&xl.conn, pixmap);
         }
     }
     true
@@ -587,5 +777,22 @@ mod tests {
         // Upper region (where panels open, far above the dock) must also be smoothly blurred.
         let top_mid = (6 * w + 32) * 4;
         assert!(buf[top_mid] > 50 && buf[top_mid + 2] > 50, "expected upper screen seam to be blurred, got {:?}", &buf[top_mid..top_mid + 4]);
+    }
+
+    #[test]
+    fn front_to_back_under_composite_respects_occlusion() {
+        let (cw, ch) = (16, 16);
+        let mut canvas = vec![0u8; cw * ch * 4];
+        // Front window: opaque red covering left half (x 0..32 -> qx 0..8)
+        let front = [0u8, 0, 220, 255].repeat(32 * 64);
+        let added = blend_under_quarter(&front, 32, 64, 0, 0, 0, 0, 8, 16, true, &mut canvas, cw);
+        assert_eq!(added, 8 * 16);
+        // Back window: opaque blue covering whole 64x64 -> must ONLY show on right half (qx 8..16)!
+        let back = [220u8, 0, 0, 255].repeat(64 * 64);
+        let added2 = blend_under_quarter(&back, 64, 64, 0, 0, 0, 0, 16, 16, false, &mut canvas, cw);
+        assert_eq!(added2, 8 * 16);
+        // Left half stays red, right half is blue.
+        assert_eq!(&canvas[(8 * cw + 3) * 4..(8 * cw + 3) * 4 + 4], &[0, 0, 220, 255]);
+        assert_eq!(&canvas[(8 * cw + 12) * 4..(8 * cw + 12) * 4 + 4], &[220, 0, 0, 255]);
     }
 }

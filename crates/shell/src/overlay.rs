@@ -293,9 +293,6 @@ impl Overlay {
             }
         }
     }
-    pub fn needs_live_backdrop(&self) -> bool {
-        self.backdrop_mode == Backdrop::Live && self.bg_live.is_none()
-    }
     /// Screen-local pixel rectangles of all currently visible glass surfaces on this monitor.
     pub fn glass_regions(&self) -> Vec<(i32, i32, u32, u32)> {
         if self.side == Side::Gone {
