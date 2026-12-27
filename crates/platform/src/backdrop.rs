@@ -12,7 +12,7 @@ use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt as _, ImageFor
 use x11rb::rust_connection::RustConnection;
 
 const SCALE: i32 = 4;
-const BLUR_RADIUS: usize = 3;
+const BLUR_RADIUS: usize = 4;
 const ROI_PAD_PX: i32 = 36;
 
 struct Atoms {
@@ -52,6 +52,7 @@ struct XLive {
 
 pub struct LiveCapturer {
     x: Option<XLive>,
+    blur_tmp: Vec<u8>,
 }
 
 impl Default for LiveCapturer {
@@ -62,7 +63,7 @@ impl Default for LiveCapturer {
 
 impl LiveCapturer {
     pub fn new() -> Self {
-        Self { x: None }
+        Self { x: None, blur_tmp: Vec::new() }
     }
 
     fn ensure(&mut self) -> Option<&XLive> {
@@ -76,44 +77,52 @@ impl LiveCapturer {
         self.x.as_ref()
     }
 
-    /// Capture, composite, blur, and saturate the live desktop behind `regions` on `monitor`.
-    /// Returns `(blurred_quarter_res_pixels, roi_hash)` so callers can skip unchanged frames.
+    /// Capture, composite, blur, and saturate the **entire monitor** behind Smooth so newly opened
+    /// panels anywhere on screen immediately show the true blurred live desktop on frame 1 (never
+    /// flashing an uncaptured wallpaper region).
+    ///
+    /// Returns `(blurred_quarter_res_pixels, full_screen_hash, visible_roi_hash)` so callers can
+    /// skip unchanged frames and silently refresh off-ROI pixels without waking the compositor.
     pub fn capture(
         &mut self,
         m: &Monitor,
         regions: &[(i32, i32, u32, u32)],
         base_wall: Option<&Pixels>,
         dark: bool,
-    ) -> Option<(Pixels, u64)> {
-        if m.w <= 0 || m.h <= 0 || regions.is_empty() {
+    ) -> Option<(Pixels, u64, u64)> {
+        if m.w <= 0 || m.h <= 0 {
             return None;
         }
-        let (rx0, ry0, rx1, ry1) = roi_union(regions, m.w, m.h, ROI_PAD_PX)?;
         let cw = ((m.w + SCALE - 1) / SCALE).max(1) as usize;
         let ch = ((m.h + SCALE - 1) / SCALE).max(1) as usize;
 
-        // Start from the unblurred quarter-res wallpaper for this monitor.
-        let mut canvas = init_canvas(cw, ch, base_wall, dark);
-
-        if let Some(xl) = self.ensure() {
-            if !composite_windows(xl, m, (rx0, ry0, rx1, ry1), &mut canvas, cw, ch) {
-                // Connection dropped; reset for next attempt.
+        // Ensure XComposite is alive before producing a live backdrop — never emit a raw wallpaper
+        // fallback when X11 capture isn't available.
+        let ok = if let Some(xl) = self.ensure() {
+            let mut canvas = init_canvas(cw, ch, base_wall, dark);
+            let captured = composite_windows(xl, m, (0, 0, m.w, m.h), &mut canvas, cw, ch);
+            if !captured {
                 self.x = None;
+                return None;
             }
-        }
-
-        // Convert monitor-pixel ROI to quarter-res coordinates (with blur margin).
-        let qx0 = ((rx0 / SCALE) as usize).min(cw);
-        let qy0 = ((ry0 / SCALE) as usize).min(ch);
-        let qx1 = (((rx1 + SCALE - 1) / SCALE) as usize).min(cw);
-        let qy1 = (((ry1 + SCALE - 1) / SCALE) as usize).min(ch);
-
-        blur_subrect(&mut canvas, cw, ch, qx0, qy0, qx1, qy1, BLUR_RADIUS);
-        let sat = if dark { 1.55 } else { 1.35 };
-        saturate_bgra_subrect(&mut canvas, cw, ch, qx0, qy0, qx1, qy1, sat);
-        let hash = fnv1a_subrect(&canvas, cw, qx0, qy0, qx1, qy1);
-
-        Some((Pixels { w: cw as u32, h: ch as u32, bgra: canvas }, hash))
+            blur_full_buf(&mut canvas, &mut self.blur_tmp, cw, ch, BLUR_RADIUS);
+            let sat = if dark { 1.55 } else { 1.35 };
+            saturate_bgra_subrect(&mut canvas, cw, ch, 0, 0, cw, ch, sat);
+            let full_hash = fnv1a_subrect(&canvas, cw, 0, 0, cw, ch);
+            let roi_hash = if let Some((rx0, ry0, rx1, ry1)) = roi_union(regions, m.w, m.h, ROI_PAD_PX) {
+                let qx0 = ((rx0 / SCALE) as usize).min(cw);
+                let qy0 = ((ry0 / SCALE) as usize).min(ch);
+                let qx1 = (((rx1 + SCALE - 1) / SCALE) as usize).min(cw);
+                let qy1 = (((ry1 + SCALE - 1) / SCALE) as usize).min(ch);
+                fnv1a_subrect(&canvas, cw, qx0, qy0, qx1, qy1)
+            } else {
+                full_hash
+            };
+            Some((Pixels { w: cw as u32, h: ch as u32, bgra: canvas }, full_hash, roi_hash))
+        } else {
+            None
+        };
+        ok
     }
 }
 
@@ -335,7 +344,89 @@ pub(crate) fn roi_union(regions: &[(i32, i32, u32, u32)], w: i32, h: i32, pad: i
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
+/// Fast zero-allocation 3-pass separable box blur across an entire `w × h` BGRA buffer using
+/// fixed-point reciprocal multiplication instead of integer division.
+fn blur_full_buf(buf: &mut [u8], tmp: &mut Vec<u8>, w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 || buf.len() < w * h * 4 {
+        return;
+    }
+    let bytes = w * h * 4;
+    if tmp.len() < bytes {
+        tmp.resize(bytes, 0);
+    }
+    let tmp_slice = &mut tmp[..bytes];
+    let r = radius as isize;
+    let mult = (1u64 << 24) / (2 * radius + 1) as u64;
+    let stride = w * 4;
+
+    let pass_h = |src: &[u8], dst: &mut [u8]| {
+        for y in 0..h {
+            let row = y * stride;
+            let mut acc = [0u32; 4];
+            for dx in -r..=r {
+                let x = dx.clamp(0, w as isize - 1) as usize;
+                let i = row + x * 4;
+                acc[0] += src[i] as u32;
+                acc[1] += src[i + 1] as u32;
+                acc[2] += src[i + 2] as u32;
+                acc[3] += src[i + 3] as u32;
+            }
+            for x in 0..w {
+                let o = row + x * 4;
+                dst[o] = ((acc[0] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                dst[o + 1] = ((acc[1] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                dst[o + 2] = ((acc[2] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                dst[o + 3] = ((acc[3] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                let xo = (x as isize - r).max(0) as usize;
+                let xi = (x + radius + 1).min(w - 1);
+                let io = row + xo * 4;
+                let ii = row + xi * 4;
+                acc[0] = acc[0] + src[ii] as u32 - src[io] as u32;
+                acc[1] = acc[1] + src[ii + 1] as u32 - src[io + 1] as u32;
+                acc[2] = acc[2] + src[ii + 2] as u32 - src[io + 2] as u32;
+                acc[3] = acc[3] + src[ii + 3] as u32 - src[io + 3] as u32;
+            }
+        }
+    };
+
+    let pass_v = |src: &[u8], dst: &mut [u8]| {
+        for x in 0..w {
+            let col = x * 4;
+            let mut acc = [0u32; 4];
+            for dy in -r..=r {
+                let y = dy.clamp(0, h as isize - 1) as usize;
+                let i = y * stride + col;
+                acc[0] += src[i] as u32;
+                acc[1] += src[i + 1] as u32;
+                acc[2] += src[i + 2] as u32;
+                acc[3] += src[i + 3] as u32;
+            }
+            for y in 0..h {
+                let o = y * stride + col;
+                dst[o] = ((acc[0] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                dst[o + 1] = ((acc[1] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                dst[o + 2] = ((acc[2] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                dst[o + 3] = ((acc[3] as u64 * mult + (1 << 23)) >> 24).min(255) as u8;
+                let yo = (y as isize - r).max(0) as usize;
+                let yi = (y + radius + 1).min(h - 1);
+                let io = yo * stride + col;
+                let ii = yi * stride + col;
+                acc[0] = acc[0] + src[ii] as u32 - src[io] as u32;
+                acc[1] = acc[1] + src[ii + 1] as u32 - src[io + 1] as u32;
+                acc[2] = acc[2] + src[ii + 2] as u32 - src[io + 2] as u32;
+                acc[3] = acc[3] + src[ii + 3] as u32 - src[io + 3] as u32;
+            }
+        }
+    };
+
+    for _ in 0..3 {
+        pass_h(buf, tmp_slice);
+        pass_v(tmp_slice, buf);
+    }
+}
+
 /// Fast 3-pass separable box blur limited strictly to `[x0..x1) × [y0..y1)` of a `w × h` BGRA buffer.
+#[cfg(test)]
 pub(crate) fn blur_subrect(buf: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, radius: usize) {
     let (x0, y0, x1, y1) = (x0.min(w), y0.min(h), x1.min(w), y1.min(h));
     if x1 <= x0 || y1 <= y0 || radius == 0 {
@@ -478,5 +569,23 @@ mod tests {
         blur_subrect(&mut b, w, h, 4, 4, 28, 28, 3);
         saturate_bgra_subrect(&mut b, w, h, 4, 4, 28, 28, 1.4);
         assert_eq!(ha, fnv1a_subrect(&b, w, 4, 4, 28, 28));
+    }
+
+    #[test]
+    fn full_buf_blur_blurs_entire_monitor_not_only_dock_roi() {
+        let (w, h) = (64, 36);
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                // Sharp vertical split across the entire canvas (top & bottom)
+                buf[i..i + 4].copy_from_slice(if x < 32 { &[10, 20, 220, 255] } else { &[220, 200, 10, 255] });
+            }
+        }
+        let mut tmp = Vec::new();
+        blur_full_buf(&mut buf, &mut tmp, w, h, BLUR_RADIUS);
+        // Upper region (where panels open, far above the dock) must also be smoothly blurred.
+        let top_mid = (6 * w + 32) * 4;
+        assert!(buf[top_mid] > 50 && buf[top_mid + 2] > 50, "expected upper screen seam to be blurred, got {:?}", &buf[top_mid..top_mid + 4]);
     }
 }

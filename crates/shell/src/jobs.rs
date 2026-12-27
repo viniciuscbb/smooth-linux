@@ -63,8 +63,8 @@ pub enum Msg {
     Agents(Option<Vec<Agent>>),
     /// A small picture of the desktop, its colour, blurred glass images, and unblurred base images by screen.
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>, Vec<(isize, Pixels)>),
-    /// Live blurred behind-window backdrop for one monitor.
-    LiveBackdrop(isize, Pixels),
+    /// Live blurred behind-window backdrop for one monitor (`monitor_id`, `pixels`, `visible_roi_changed`).
+    LiveBackdrop(isize, Pixels, bool),
     /// Desktop wallpaper or colour scheme changed in GNOME settings.
     DesktopChanged,
     Wallpapers(Vec<String>),
@@ -541,7 +541,8 @@ pub fn backdrop(link: &Link) -> Sender<BackdropCmd> {
     thread("backdrop", move || {
         let mut cap = os::backdrop::LiveCapturer::new();
         let mut bases: std::collections::HashMap<isize, Pixels> = std::collections::HashMap::new();
-        let mut hashes: std::collections::HashMap<isize, u64> = std::collections::HashMap::new();
+        let mut full_hashes: std::collections::HashMap<isize, u64> = std::collections::HashMap::new();
+        let mut roi_hashes: std::collections::HashMap<isize, u64> = std::collections::HashMap::new();
         while let Ok(first) = rx.recv() {
             let mut capture_req = None;
             let mut apply = |cmd: BackdropCmd, capture_req: &mut Option<(Vec<(os::util::Monitor, Vec<(i32, i32, u32, u32)>)>, bool, bool)>| {
@@ -551,7 +552,8 @@ pub fn backdrop(link: &Link) -> Sender<BackdropCmd> {
                         for (id, px) in v {
                             bases.insert(id, px);
                         }
-                        hashes.clear();
+                        full_hashes.clear();
+                        roi_hashes.clear();
                     }
                     BackdropCmd::Capture { screens, dark, force } => {
                         let prev_force = capture_req.as_ref().is_some_and(|c| c.2);
@@ -565,10 +567,13 @@ pub fn backdrop(link: &Link) -> Sender<BackdropCmd> {
             }
             if let Some((screens, dark, force)) = capture_req {
                 for (m, regions) in screens {
-                    if let Some((px, hash)) = cap.capture(&m, &regions, bases.get(&m.id), dark) {
-                        if force || hashes.get(&m.id) != Some(&hash) {
-                            hashes.insert(m.id, hash);
-                            link.send(Msg::LiveBackdrop(m.id, px));
+                    if let Some((px, full_hash, roi_hash)) = cap.capture(&m, &regions, bases.get(&m.id), dark) {
+                        let full_changed = force || full_hashes.get(&m.id) != Some(&full_hash);
+                        if full_changed {
+                            let visible_changed = force || roi_hashes.get(&m.id) != Some(&roi_hash);
+                            full_hashes.insert(m.id, full_hash);
+                            roi_hashes.insert(m.id, roi_hash);
+                            link.send(Msg::LiveBackdrop(m.id, px, visible_changed));
                         }
                     }
                 }

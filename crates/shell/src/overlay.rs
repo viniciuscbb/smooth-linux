@@ -268,7 +268,8 @@ impl Overlay {
                 self.bg_live = None;
             }
             Backdrop::Live => {
-                self.bg_wall = wall.cloned().or_else(|| st.wallpaper.clone());
+                // Never show the static wallpaper backdrop in Live mode — only live captured desktop frames.
+                self.bg_wall = None;
             }
         }
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
@@ -281,11 +282,19 @@ impl Overlay {
         Ok(())
     }
     /// Update the live blurred behind-window backdrop for this monitor.
-    pub fn set_live_backdrop(&mut self, bmp: Rc<Bitmap>) {
+    /// When `visible_changed` is false, the texture is updated silently so newly opened panels
+    /// already have fresh live pixels on frame 1 without triggering unnecessary dock repaints.
+    pub fn set_live_backdrop(&mut self, bmp: Rc<Bitmap>, visible_changed: bool) {
         if self.backdrop_mode == Backdrop::Live {
+            let first = self.bg_live.is_none();
             self.bg_live = Some(bmp);
-            self.needs_present = true;
+            if first || visible_changed {
+                self.needs_present = true;
+            }
         }
+    }
+    pub fn needs_live_backdrop(&self) -> bool {
+        self.backdrop_mode == Backdrop::Live && self.bg_live.is_none()
     }
     /// Screen-local pixel rectangles of all currently visible glass surfaces on this monitor.
     pub fn glass_regions(&self) -> Vec<(i32, i32, u32, u32)> {
@@ -1025,7 +1034,7 @@ impl Overlay {
         let bg = match self.backdrop_mode {
             Backdrop::Solid => None,
             Backdrop::Wallpaper => self.bg_wall.as_deref(),
-            Backdrop::Live => self.bg_live.as_deref().or(self.bg_wall.as_deref()),
+            Backdrop::Live => self.bg_live.as_deref(),
         };
         let dirty = union_region(cur, self.prev_bounds);
         if let Some((dx, dy, dw, dh)) = dirty {

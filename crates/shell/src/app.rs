@@ -550,7 +550,7 @@ impl App {
         }
         let live = self.live_glass() && self.visible && !self.game && self.screens.iter().any(|s| s.side != Side::Gone);
         if live && !self.waiting(Tick::Backdrop) {
-            self.after(Tick::Backdrop, 220);
+            self.after(Tick::Backdrop, 320);
         } else if !live {
             self.cancel(Tick::Backdrop);
         }
@@ -1212,9 +1212,9 @@ impl App {
                 }
                 self.dirty |= topic::WALL;
             }
-            Msg::LiveBackdrop(monitor_id, p) => {
+            Msg::LiveBackdrop(monitor_id, p, visible_changed) => {
                 if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == monitor_id) {
-                    s.set_live_backdrop(Bitmap::new(p.w, p.h, p.bgra));
+                    s.set_live_backdrop(Bitmap::new(p.w, p.h, p.bgra), visible_changed);
                 }
             }
             Msg::DesktopChanged => {
@@ -1286,9 +1286,10 @@ impl App {
         if !self.live_glass() || !self.visible || self.game {
             return;
         }
-        // Defer background live-backdrop refreshes while spring/keyframe animations are in flight
-        // so GlassCache stays hot and frames stay locked at the display refresh rate.
-        if !force && self.screens.iter().any(|o| o.animating(Instant::now())) {
+        // Defer periodic live-backdrop refreshes while spring/keyframe animations are in flight
+        // (unless the initial live frame hasn't arrived yet) so GlassCache stays hot at 60–120 Hz.
+        let missing = self.screens.iter().any(|o| o.side != Side::Gone && o.needs_live_backdrop());
+        if !force && !missing && self.screens.iter().any(|o| o.animating(Instant::now())) {
             self.after(Tick::Backdrop, 120);
             return;
         }
@@ -1296,14 +1297,13 @@ impl App {
             .screens
             .iter()
             .filter_map(|s| {
-                let regs = s.glass_regions();
-                (!regs.is_empty()).then(|| (s.m.clone(), regs))
+                (s.side != Side::Gone).then(|| (s.m.clone(), s.glass_regions()))
             })
             .collect();
         if !screens.is_empty() {
             let _ = self.to.backdrop.send(BackdropCmd::Capture { screens, dark: self.st.pal.dark, force });
         }
-        self.after(Tick::Backdrop, 220);
+        self.after(Tick::Backdrop, 320);
     }
     pub fn restyle(&mut self) {
         let mode = self.backdrop_mode();
