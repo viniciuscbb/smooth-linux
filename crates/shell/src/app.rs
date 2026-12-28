@@ -22,7 +22,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, keys, media, net, notify, phone, power, taskbar, tray, util, wins};
+use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -123,7 +123,6 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
-    pub phone: Sender<phone::Cmd>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
     pub light: Sender<power::Cmd>,
@@ -272,7 +271,6 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
-            phone: phone::start(link.post(Msg::Phone)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes)),
@@ -1006,16 +1004,6 @@ impl App {
                     st.net = n;
                     self.dirty |= topic::NET;
                 }
-            }
-            Msg::Phone(p) => {
-                if st.phone != p {
-                    st.phone = p;
-                    self.dirty |= topic::PHONE;
-                }
-            }
-            Msg::PhoneFile(dev_id, path) => {
-                let _ = self.to.phone.send(phone::Cmd::SendFile(dev_id, path));
-                self.say(tr("Phone"), tr("Sending file to phone…"));
             }
             Msg::Screens(v) => {
                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
@@ -1915,11 +1903,6 @@ impl App {
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
-            What::Widget(Island::Phone) => {
-                self.st.phone_reply = None;
-                let _ = self.to.phone.send(phone::Cmd::Watch(true));
-                let _ = self.to.phone.send(phone::Cmd::Refresh);
-            }
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
@@ -1956,8 +1939,6 @@ impl App {
             self.set(|c| c.general.welcomed = true);
         }
         let _ = self.to.audio.send(audio::Cmd::Watch(false));
-        let _ = self.to.phone.send(phone::Cmd::Watch(false));
-        self.st.phone_reply = None;
         self.focus = None;
         self.soft = false;
         self.switch_cursor = None;

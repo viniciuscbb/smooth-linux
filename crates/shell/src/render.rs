@@ -103,11 +103,6 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.field = Some(Field::NoteLine);
             What::Notes
         }
-        "phone" => What::Widget(Island::Phone),
-        "phone-empty" => {
-            st.phone = Default::default();
-            What::Widget(Island::Phone)
-        }
         "start" => What::Start,
         "search" => {
             st.drafts.insert(Field::Search, TextBox::new("no"));
@@ -510,7 +505,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Phone, Island::Ai, Island::Disk, Island::ShowDesktop];
+    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
@@ -615,49 +610,6 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
             ses(r"C:\Windows\notepad.exe", "Notepad", 0.4, true),
             ses("Notes", "Notes", 0.72, false),
             ses("", "", 0.5, false),
-        ],
-    };
-    st.phone = os::phone::PhoneState {
-        backend: Some(os::phone::Backend::GsConnect),
-        devices: vec![
-            os::phone::PhoneDevice {
-                id: "pixel8".into(),
-                name: "Pixel 8 Pro".into(),
-                reachable: true,
-                paired: true,
-                battery: Some(84),
-                charging: true,
-                backend: os::phone::Backend::GsConnect,
-            },
-            os::phone::PhoneDevice {
-                id: "tab".into(),
-                name: "Galaxy Tab S9".into(),
-                reachable: false,
-                paired: true,
-                battery: Some(52),
-                charging: false,
-                backend: os::phone::Backend::GsConnect,
-            },
-        ],
-        notes: vec![
-            os::phone::PhoneNote {
-                id: "n1".into(),
-                device_id: "pixel8".into(),
-                app: "WhatsApp".into(),
-                title: "Lucas".into(),
-                text: "Já chegou no escritório? Trouxe o café!".into(),
-                reply_id: Some("r1".into()),
-                clearable: true,
-            },
-            os::phone::PhoneNote {
-                id: "n2".into(),
-                device_id: "pixel8".into(),
-                app: "Telegram".into(),
-                title: "Design Team".into(),
-                text: "Novos ícones do Smooth ficaram incríveis".into(),
-                reply_id: Some("r2".into()),
-                clearable: true,
-            },
         ],
     };
     st.gpu_renderer = Some("Mesa Intel(R) Iris(R) Xe".into());

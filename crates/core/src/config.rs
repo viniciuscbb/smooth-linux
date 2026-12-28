@@ -104,9 +104,16 @@ pub enum Island {
     Github,
     ScreenTime,
     Wallpaper,
-    Phone,
     Tray,
     ShowDesktop,
+}
+
+fn de_islands<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Island>, D::Error> {
+    let raw: Vec<String> = Vec::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|s| toml::Value::String(s).try_into::<Island>().ok())
+        .collect())
 }
 
 impl Island {
@@ -122,7 +129,6 @@ impl Island {
         Island::Github,
         Island::ScreenTime,
         Island::Wallpaper,
-        Island::Phone,
         Island::Tray,
         Island::ShowDesktop,
     ];
@@ -188,6 +194,7 @@ pub struct Look {
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
+    #[serde(deserialize_with = "de_islands")]
     pub order: Vec<Island>,
     pub all_screens: bool,
     /// Only with a bar on every screen.
@@ -563,5 +570,10 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn unknown_islands_in_order_are_ignored() {
+        let c = Config::parse("[bar]\norder = [\"status\", \"pill\", \"phone\", \"apps\", \"cpu\"]\n");
+        assert_eq!(c.bar.order, vec![Island::Status, Island::Pill, Island::Apps, Island::Cpu]);
     }
 }

@@ -111,7 +111,6 @@ pub enum Field {
     NoteSearch,
     NoteTitle,
     NoteLine,
-    PhoneReply,
     Agenda,
     Timer,
     WifiPassword,
@@ -239,15 +238,6 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
-    PhoneSelect(String),
-    PhoneRefresh,
-    PhoneRing(String),
-    PhonePing(String),
-    PhoneClipboard(String),
-    PhoneSendFile(String),
-    PhoneDismiss(String, String),
-    PhoneReplyStart(String, String),
-    PhoneOpenApp,
     QuickNoteNew,
     QuickNoteSelect(String),
     QuickNotePin(String),
@@ -439,10 +429,6 @@ pub struct State {
     pub app_volume: Option<AppVolume>,
     pub tray: Vec<os::tray::Icon>,
 
-    pub phone: os::phone::PhoneState,
-    pub phone_selected: Option<String>,
-    pub phone_reply: Option<(String, String)>,
-
     pub quick_notes: Vec<QuickNote>,
     pub note_selected: Option<String>,
     /// Active OpenGL ES GPU renderer name when the optional GPU backend is running.
@@ -534,9 +520,6 @@ impl State {
             volume_until: None,
             app_volume: None,
             tray: vec![],
-            phone: Default::default(),
-            phone_selected: None,
-            phone_reply: None,
             quick_notes: vec![],
             note_selected: None,
             gpu_renderer: None,
@@ -782,10 +765,6 @@ impl State {
             }
         }
         self.quick_notes.first()
-    }
-    /// Active Android device from KDE Connect / GSConnect.
-    pub fn active_phone(&self) -> Option<&os::phone::PhoneDevice> {
-        self.phone.active(self.phone_selected.as_deref())
     }
 }
 

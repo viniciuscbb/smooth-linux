@@ -102,14 +102,6 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
-        Island::Phone => match st.active_phone() {
-            Some(d) if d.reachable => match d.battery {
-                Some(b) => format!("{} · {}", d.name, smooth_core::i18n::percent(b)),
-                None => d.name.clone(),
-            },
-            Some(d) => format!("{} · {}", d.name, tr("Offline")),
-            None => tr("No phone connected").into(),
-        },
         _ => String::new(),
     }
 }
@@ -154,7 +146,6 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
-        Island::Phone => w("Phone"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
@@ -456,34 +447,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.gap(5.0);
             return;
         }
-        Island::Phone => match st.active_phone() {
-            Some(d) if d.reachable => {
-                let bcol = super::phone::battery_color(&c, d);
-                let unread = st.phone.notes.iter().any(|n| n.device_id == d.id);
-                if let Some(pct) = d.battery {
-                    f.add(24.0, |ui, r| {
-                        ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, pct as f32 / 100.0, bcol, c.track);
-                        ui.p.icon(if d.charging { g::BOLT } else { g::PHONE }, r, 10.5, if d.charging { bcol } else { c.dim });
-                    });
-                    f.gap(7.0);
-                    f.sized(&smooth_core::i18n::percent(pct), "100%", 13.0, 600, c.text);
-                } else {
-                    f.icon(g::PHONE, 15.0, c.accent);
-                    f.gap(7.0);
-                    let w = f.sh.measure(&d.name, 12.5, 600, None).0.min(92.0).ceil() + 1.0;
-                    f.add(w, |ui, r| ui.text(&d.name, r, 12.5, 600, c.text));
-                }
-                if unread {
-                    f.gap(6.0);
-                    f.add(6.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.0, c.accent));
-                }
-            }
-            _ => {
-                f.icon(g::PHONE, 14.5, c.dim);
-                f.gap(6.0);
-                f.text(tr("Phone"), 12.5, 400, c.dim);
-            }
-        },
         _ => {}
     }
     f.gap(14.0);

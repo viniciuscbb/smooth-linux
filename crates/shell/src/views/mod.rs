@@ -4,7 +4,6 @@ pub mod clips;
 pub mod home;
 pub mod menu;
 pub mod notes;
-pub mod phone;
 pub mod quick;
 pub mod settings;
 pub mod start;
@@ -44,8 +43,7 @@ pub mod topic {
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
     pub const PLAYERS: u32 = 1 << 24;
-    pub const PHONE: u32 = 1 << 25;
-    pub const QUICK_NOTES: u32 = 1 << 26;
+    pub const QUICK_NOTES: u32 = 1 << 25;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -89,7 +87,6 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
-        What::Island(I::Phone) | What::Widget(I::Phone) => PHONE | EDIT | VIEW,
         What::Widget(_) => VIEW,
         What::Home => MEDIA | TIMER | NOTES | QUICK_NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Start => SEARCH | ICONS | APPS | QUICK_NOTES | EDIT | VIEW,
@@ -242,7 +239,6 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
-        What::Widget(smooth_core::config::Island::Phone) => phone::body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
         _ => {}
     }

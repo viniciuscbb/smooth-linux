@@ -845,12 +845,6 @@ impl App {
                         self.dirty |= topic::EDIT;
                         self.edited(f);
                     }
-                    Some(Field::PhoneReply) => {
-                        self.st.phone_reply = None;
-                        self.st.drafts.remove(&Field::PhoneReply);
-                        self.set_field(None);
-                        self.dirty |= topic::PHONE | topic::VIEW;
-                    }
                     Some(Field::WifiPassword) => {
                         self.set_field(None);
                         self.forget_password();

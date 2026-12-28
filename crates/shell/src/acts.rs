@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{notes, quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, phone, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -415,56 +415,6 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
-            Act::PhoneSelect(id) => {
-                self.st.phone_selected = Some(id);
-                self.st.phone_reply = None;
-                self.dirty |= topic::PHONE | topic::VIEW;
-            }
-            Act::PhoneRefresh => {
-                let _ = self.to.phone.send(phone::Cmd::Refresh);
-            }
-            Act::PhoneRing(id) => {
-                let _ = self.to.phone.send(phone::Cmd::Ring(id));
-                self.say(tr("Phone"), tr("Ringing your phone…"));
-            }
-            Act::PhonePing(id) => {
-                let _ = self.to.phone.send(phone::Cmd::Ping(id));
-                self.say(tr("Phone"), tr("Ping sent"));
-            }
-            Act::PhoneClipboard(id) => {
-                let _ = self.to.phone.send(phone::Cmd::SendClipboard(id));
-                self.say(tr("Phone"), tr("Clipboard sent to phone"));
-            }
-            Act::PhoneSendFile(id) => {
-                self.close(false);
-                jobs::phone_send_file(&self.link, id);
-            }
-            Act::PhoneDismiss(dev_id, note_id) => {
-                self.st.phone.notes.retain(|n| !(n.device_id == dev_id && n.id == note_id));
-                let _ = self.to.phone.send(phone::Cmd::DismissNote(dev_id, note_id));
-                self.dirty |= topic::PHONE;
-            }
-            Act::PhoneReplyStart(dev_id, reply_id) => {
-                let same = self.st.phone_reply.as_ref().is_some_and(|(d, r)| *d == dev_id && *r == reply_id);
-                if same {
-                    self.st.phone_reply = None;
-                    self.set_field(None);
-                } else {
-                    self.st.phone_reply = Some((dev_id, reply_id));
-                    self.st.drafts.insert(Field::PhoneReply, TextBox::default());
-                    self.set_field(Some(Field::PhoneReply));
-                }
-                self.dirty |= topic::PHONE | topic::VIEW;
-            }
-            Act::PhoneOpenApp => {
-                let backend = self.st.phone.backend;
-                self.close(false);
-                util::thread("phone-app", move || {
-                    if !phone::open_settings(backend) {
-                        util::open("https://kdeconnect.kde.org/");
-                    }
-                });
-            }
             Act::QuickNoteNew => {
                 let dir = crate::app::file("notes");
                 let note = notes::create(&dir, tr("New note"), "", util::now());
@@ -730,18 +680,6 @@ impl App {
                 }
                 clear(self);
                 self.dirty |= topic::QUICK_NOTES;
-            }
-            Field::PhoneReply => {
-                if text.is_empty() {
-                    return;
-                }
-                if let Some((dev_id, reply_id)) = self.st.phone_reply.take() {
-                    let _ = self.to.phone.send(phone::Cmd::ReplyNote(dev_id, reply_id, text));
-                    self.say(tr("Phone"), tr("Reply sent"));
-                }
-                clear(self);
-                self.set_field(None);
-                self.dirty |= topic::PHONE | topic::VIEW;
             }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();

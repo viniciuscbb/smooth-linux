@@ -26,8 +26,6 @@ pub enum Msg {
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
-    Phone(os::phone::PhoneState),
-    PhoneFile(String, String),
     Screens(Vec<os::power::Screen>),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
     InUse(os::privacy::InUse),
@@ -613,16 +611,6 @@ pub fn choose_icon(link: &Link, id: String) {
     thread("icon", move || {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
-        }
-    });
-}
-
-/// Let the user choose any file to share with an Android phone over KDE Connect / GSConnect.
-pub fn phone_send_file(link: &Link, device_id: String) {
-    let link = link.clone();
-    thread("phone-file", move || {
-        if let Some(p) = crate::pick::any_file() {
-            link.send(Msg::PhoneFile(device_id, p));
         }
     });
 }
