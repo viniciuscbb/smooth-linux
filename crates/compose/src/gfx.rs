@@ -66,6 +66,7 @@ impl Layer {
         self.size.set((pw, ph));
         self.visual.set_size(pw as f32, ph as f32);
         *self.buffer.borrow_mut() = Some(pm);
+        self.visual.bump_layer_version();
         self.painted.set(self.gfx.generation());
         Ok(())
     }
@@ -77,6 +78,7 @@ impl Layer {
     }
     pub fn clear(&self) {
         *self.buffer.borrow_mut() = None;
+        self.visual.bump_layer_version();
     }
     pub fn pixel_size(&self) -> (u32, u32) {
         self.size.get()

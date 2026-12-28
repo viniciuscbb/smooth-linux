@@ -207,6 +207,8 @@ pub struct Node {
     pub delayed: Vec<DelayedSpring>,
     pub fade_top: f32,
     pub fade_bottom: f32,
+    /// Monotonic version bumped whenever a backing `Layer` pixmap is repainted (used by the GPU texture cache).
+    pub(crate) layer_ver: std::cell::Cell<u64>,
     /// Optional lens magnification binding: `(lens_state, reach, max_scale)`.
     pub lens: Option<(Rc<RefCell<LensState>>, f32, f32)>,
     shadow_cache: RefCell<Option<ShadowCache>>,
@@ -250,6 +252,7 @@ impl Visual {
             delayed: vec![],
             fade_top: 0.0,
             fade_bottom: 0.0,
+            layer_ver: std::cell::Cell::new(0),
             lens: None,
             shadow_cache: RefCell::new(None),
             glass_cache: RefCell::new(None),
@@ -303,6 +306,10 @@ impl Visual {
         let mut n = self.0.borrow_mut();
         n.fade_top = top.max(0.0);
         n.fade_bottom = bottom.max(0.0);
+    }
+    pub(crate) fn bump_layer_version(&self) {
+        let n = self.0.borrow();
+        n.layer_ver.set(n.layer_ver.get().wrapping_add(1));
     }
     pub fn clear_children(&self) {
         self.0.borrow_mut().children.clear();
@@ -747,7 +754,7 @@ fn expand_bounds(acc: &mut Option<(f32, f32, f32, f32)>, tf: Transform, x0: f32,
     }
 }
 
-fn node_transform(n: &Node, now: Instant, parent_tf: Transform, parent_size: (f32, f32)) -> (Transform, f32, f32, f32) {
+pub(crate) fn node_transform(n: &Node, now: Instant, parent_tf: Transform, parent_size: (f32, f32)) -> (Transform, f32, f32, f32) {
     let mut x = node_val(n, Prop::OffsetX, n.x.value(now), now);
     let mut y = node_val(n, Prop::OffsetY, n.y.value(now), now);
     let w = node_val(n, Prop::Width, n.w.value(now), now);
@@ -1557,7 +1564,7 @@ fn sk_col(c: Color) -> tiny_skia::Color {
         .unwrap_or(tiny_skia::Color::TRANSPARENT)
 }
 
-fn node_val(n: &Node, prop: Prop, base: f32, now: Instant) -> f32 {
+pub(crate) fn node_val(n: &Node, prop: Prop, base: f32, now: Instant) -> f32 {
     for k in &n.kf {
         if k.prop == prop {
             return k.sample(now).0;

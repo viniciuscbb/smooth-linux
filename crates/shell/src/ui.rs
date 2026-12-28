@@ -86,6 +86,10 @@ pub mod g {
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
+    pub const PHONE: char = '\u{E8EA}';
+    pub const NOTE: char = '\u{E70B}';
+    pub const SEND: char = '\u{E724}';
+    pub const RING: char = '\u{E8F3}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
@@ -132,6 +136,8 @@ pub struct Sprite {
     pub draw: Drawn,
     /// Grows when the pointer comes near.
     pub magnify: bool,
+    /// Optional audio badge on the bottom-right corner (`Some(false)` = playing, `Some(true)` = muted).
+    pub audio: Option<bool>,
 }
 #[derive(Clone)]
 pub enum Drawn {
@@ -400,7 +406,7 @@ pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
     p.text(&l, r, Ui::style(r.h * 0.5, 600, c.dim, Align::Center));
 }
 
-pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
+pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, audio: Option<bool>, r: Rect) {
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
@@ -413,6 +419,18 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
                 p.fill(q, s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) });
             }
         }
+    }
+    if let Some(muted) = audio {
+        let d = (r.w * 0.48).clamp(11.5, 15.0);
+        let cx = r.right() - d * 0.42;
+        let cy = r.bottom() - d * 0.42;
+        let halo = if c.dark { smooth_core::color::rgb(0x101218).alpha(0.92) } else { Color::WHITE.alpha(0.96) };
+        p.circle(cx, cy, d * 0.5 + 1.4, halo);
+        let fill = if muted { c.raised.mix(c.dim, 0.25) } else { c.accent };
+        p.circle(cx, cy, d * 0.5, fill);
+        let badge = rect(cx - d * 0.5, cy - d * 0.5, d, d);
+        let fg = if muted { c.dim } else { c.on_accent };
+        p.icon(if muted { g::MUTE } else { g::VOLUME[2] }, badge, d * 0.62, fg);
     }
 }
 

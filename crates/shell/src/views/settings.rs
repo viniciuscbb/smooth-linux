@@ -191,6 +191,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Phone => tr("Phone"),
         Island::ShowDesktop => tr("Show desktop"),
     }
 }
@@ -221,6 +222,16 @@ fn rows(l: &mut List, p: Page) {
                 tr("Background"),
                 tr("Live blurs what is behind; wallpaper costs less"),
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
+            );
+            let gpu_sub = match (cfg.look.renderer, st.gpu_renderer.as_deref()) {
+                (Backend::Gpu, Some(name)) => tr("GPU active: {}").replace("{}", name),
+                (Backend::Gpu, None) => tr("GPU unavailable; using CPU").into(),
+                (Backend::Cpu, _) => tr("Uses OpenGL ES hardware acceleration when available").into(),
+            };
+            l.pick(
+                tr("Renderer"),
+                &gpu_sub,
+                picks!(cfg.look.renderer, look.renderer; tr("CPU") => Backend::Cpu, tr("GPU (OpenGL)") => Backend::Gpu),
             );
             if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
@@ -292,6 +303,7 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
             l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
+            l.toggle(tr("Quick notes"), "", cfg.home.notes, |c| c.home.notes ^= true);
             l.toggle(tr("Notifications"), "", cfg.home.notifications, |c| c.home.notifications ^= true);
             l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
             l.section(tr("Focus"));

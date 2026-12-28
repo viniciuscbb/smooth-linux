@@ -10,8 +10,8 @@ use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
-use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_core::{notes, quickadd, Rect};
+use smooth_platform::{apps, audio, clipboard, media, net, notify, phone, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -316,8 +316,14 @@ impl App {
                 for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
                     s.muted = on;
                 }
+                if let Some(av) = &mut self.st.app_volume {
+                    if av.exe == exe {
+                        av.muted = on;
+                        av.until = Instant::now() + Duration::from_millis(1600);
+                    }
+                }
                 let _ = self.to.audio.send(audio::Cmd::SessionMute(exe, on));
-                self.dirty |= topic::SOUND;
+                self.dirty |= topic::SOUND | topic::PILL | topic::APPS;
             }
             Act::Mode(m) => {
                 self.st.mode = Some(m);
@@ -408,6 +414,160 @@ impl App {
             Act::ColorPicker => {
                 self.close(false);
                 crate::pick::colour(&self.link);
+            }
+            Act::PhoneSelect(id) => {
+                self.st.phone_selected = Some(id);
+                self.st.phone_reply = None;
+                self.dirty |= topic::PHONE | topic::VIEW;
+            }
+            Act::PhoneRefresh => {
+                let _ = self.to.phone.send(phone::Cmd::Refresh);
+            }
+            Act::PhoneRing(id) => {
+                let _ = self.to.phone.send(phone::Cmd::Ring(id));
+                self.say(tr("Phone"), tr("Ringing your phone…"));
+            }
+            Act::PhonePing(id) => {
+                let _ = self.to.phone.send(phone::Cmd::Ping(id));
+                self.say(tr("Phone"), tr("Ping sent"));
+            }
+            Act::PhoneClipboard(id) => {
+                let _ = self.to.phone.send(phone::Cmd::SendClipboard(id));
+                self.say(tr("Phone"), tr("Clipboard sent to phone"));
+            }
+            Act::PhoneSendFile(id) => {
+                self.close(false);
+                jobs::phone_send_file(&self.link, id);
+            }
+            Act::PhoneDismiss(dev_id, note_id) => {
+                self.st.phone.notes.retain(|n| !(n.device_id == dev_id && n.id == note_id));
+                let _ = self.to.phone.send(phone::Cmd::DismissNote(dev_id, note_id));
+                self.dirty |= topic::PHONE;
+            }
+            Act::PhoneReplyStart(dev_id, reply_id) => {
+                let same = self.st.phone_reply.as_ref().is_some_and(|(d, r)| *d == dev_id && *r == reply_id);
+                if same {
+                    self.st.phone_reply = None;
+                    self.set_field(None);
+                } else {
+                    self.st.phone_reply = Some((dev_id, reply_id));
+                    self.st.drafts.insert(Field::PhoneReply, TextBox::default());
+                    self.set_field(Some(Field::PhoneReply));
+                }
+                self.dirty |= topic::PHONE | topic::VIEW;
+            }
+            Act::PhoneOpenApp => {
+                let backend = self.st.phone.backend;
+                self.close(false);
+                util::thread("phone-app", move || {
+                    if !phone::open_settings(backend) {
+                        util::open("https://kdeconnect.kde.org/");
+                    }
+                });
+            }
+            Act::QuickNoteNew => {
+                let dir = crate::app::file("notes");
+                let note = notes::create(&dir, tr("New note"), "", util::now());
+                let id = note.id.clone();
+                let title = note.title.clone();
+                self.st.quick_notes.insert(0, note);
+                notes::sort_notes(&mut self.st.quick_notes);
+                self.st.note_selected = Some(id);
+                self.st.drafts.insert(Field::NoteTitle, TextBox::new(&title));
+                self.st.drafts.insert(Field::NoteLine, TextBox::default());
+                if self.panel() != Some(&What::Notes) {
+                    self.open(What::Notes, Some(at.monitor), None);
+                }
+                self.set_field(Some(Field::NoteTitle));
+                if let Some(t) = self.st.drafts.get_mut(&Field::NoteTitle) {
+                    t.select_all();
+                }
+                self.dirty |= topic::QUICK_NOTES | topic::EDIT | topic::VIEW;
+            }
+            Act::QuickNoteSelect(id) => {
+                self.st.note_selected = Some(id.clone());
+                if let Some(title) = self.st.quick_notes.iter().find(|n| n.id == id).map(|n| n.title.clone()) {
+                    self.st.drafts.insert(Field::NoteTitle, TextBox::new(&title));
+                }
+                if self.panel() != Some(&What::Notes) {
+                    self.open(What::Notes, Some(at.monitor), None);
+                } else {
+                    self.set_field(Some(Field::NoteLine));
+                }
+                self.dirty |= topic::QUICK_NOTES | topic::VIEW;
+            }
+            Act::QuickNotePin(id) => {
+                let now = util::now();
+                if let Some(n) = self.st.quick_notes.iter_mut().find(|n| n.id == id) {
+                    n.pinned ^= true;
+                    let _ = notes::save(n, now);
+                }
+                notes::sort_notes(&mut self.st.quick_notes);
+                self.dirty |= topic::QUICK_NOTES;
+            }
+            Act::QuickNoteDelete(id) => {
+                if let Some(pos) = self.st.quick_notes.iter().position(|n| n.id == id) {
+                    let removed = self.st.quick_notes.remove(pos);
+                    let _ = notes::delete(&removed);
+                }
+                if self.st.note_selected.as_deref() == Some(id.as_str()) {
+                    let next = self.st.quick_notes.first().map(|n| (n.id.clone(), n.title.clone()));
+                    self.st.note_selected = next.as_ref().map(|(i, _)| i.clone());
+                    self.st.drafts.insert(Field::NoteTitle, TextBox::new(next.as_ref().map_or("", |(_, t)| t.as_str())));
+                }
+                self.dirty |= topic::QUICK_NOTES | topic::VIEW;
+            }
+            Act::QuickNoteCheck(id, line) => {
+                let now = util::now();
+                if let Some(n) = self.st.quick_notes.iter_mut().find(|n| n.id == id) {
+                    if let Some(next_body) = notes::toggle_checkbox(&n.body, line) {
+                        n.body = next_body;
+                        let _ = notes::save(n, now);
+                    }
+                }
+                self.dirty |= topic::QUICK_NOTES;
+            }
+            Act::QuickNoteDelLine(id, line) => {
+                let now = util::now();
+                if let Some(n) = self.st.quick_notes.iter_mut().find(|n| n.id == id) {
+                    n.body = notes::delete_line(&n.body, line);
+                    let _ = notes::save(n, now);
+                    let title = n.title.clone();
+                    self.st.drafts.insert(Field::NoteTitle, TextBox::new(&title));
+                }
+                self.dirty |= topic::QUICK_NOTES;
+            }
+            Act::QuickNoteInsertPrefix(prefix) => {
+                let tb = self.st.drafts.entry(Field::NoteLine).or_default();
+                if !tb.text.starts_with(&prefix) {
+                    tb.text = format!("{prefix}{}", tb.text.trim_start());
+                    tb.caret = tb.text.chars().count();
+                    tb.anchor = tb.caret;
+                }
+                self.set_field(Some(Field::NoteLine));
+                self.dirty |= topic::EDIT;
+            }
+            Act::QuickNoteCopy(id) => {
+                if let Some(body) = self.st.quick_notes.iter().find(|n| n.id == id).map(|n| n.body.clone()) {
+                    if self.copy(&body) {
+                        self.say(tr("Copied"), &self.st.quick_notes.iter().find(|n| n.id == id).map_or("", |n| n.title.as_str()).to_string());
+                    }
+                }
+            }
+            Act::QuickNoteOpenExt(id) => {
+                if let Some(path) = self.st.quick_notes.iter().find(|n| n.id == id).map(|n| n.path.to_string_lossy().into_owned()) {
+                    self.act(Act::Url(path), at);
+                }
+            }
+            Act::QuickNotesFolder => {
+                let dir = crate::app::file("notes");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.to_string_lossy().into_owned();
+                self.expect();
+                self.close(false);
+                util::thread("open-notes", move || {
+                    util::open(&path);
+                });
             }
             Act::Quit => self.quit(),
             Act::RestartExplorer => {
@@ -526,7 +686,63 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips => {}
+            Field::Search | Field::Filter | Field::Clips | Field::NoteSearch => {}
+            Field::QuickNote => {
+                if text.is_empty() {
+                    return;
+                }
+                let dir = crate::app::file("notes");
+                let now = util::now();
+                let note = if text.starts_with('#') || text.starts_with("- ") || text.starts_with("* ") || text.starts_with("> ") {
+                    notes::create(&dir, "", &text, now)
+                } else {
+                    notes::create(&dir, &text, "", now)
+                };
+                self.st.note_selected = Some(note.id.clone());
+                self.st.quick_notes.insert(0, note);
+                notes::sort_notes(&mut self.st.quick_notes);
+                clear(self);
+                self.dirty |= topic::QUICK_NOTES;
+            }
+            Field::NoteTitle => {
+                self.update_note_title();
+                self.set_field(Some(Field::NoteLine));
+            }
+            Field::NoteLine => {
+                if text.is_empty() {
+                    return;
+                }
+                let now = util::now();
+                if let Some(id) = self.st.current_note().map(|n| n.id.clone()) {
+                    if let Some(n) = self.st.quick_notes.iter_mut().find(|n| n.id == id) {
+                        n.body = notes::append_line(&n.body, &text);
+                        let _ = notes::save(n, now);
+                        let title = n.title.clone();
+                        self.st.drafts.insert(Field::NoteTitle, TextBox::new(&title));
+                    }
+                    notes::sort_notes(&mut self.st.quick_notes);
+                } else {
+                    let dir = crate::app::file("notes");
+                    let note = notes::create(&dir, "", &text, now);
+                    self.st.note_selected = Some(note.id.clone());
+                    self.st.drafts.insert(Field::NoteTitle, TextBox::new(&note.title));
+                    self.st.quick_notes.insert(0, note);
+                }
+                clear(self);
+                self.dirty |= topic::QUICK_NOTES;
+            }
+            Field::PhoneReply => {
+                if text.is_empty() {
+                    return;
+                }
+                if let Some((dev_id, reply_id)) = self.st.phone_reply.take() {
+                    let _ = self.to.phone.send(phone::Cmd::ReplyNote(dev_id, reply_id, text));
+                    self.say(tr("Phone"), tr("Reply sent"));
+                }
+                clear(self);
+                self.set_field(None);
+                self.dirty |= topic::PHONE | topic::VIEW;
+            }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 // On another day's page a day has to be named only to mean a different one.
@@ -616,7 +832,24 @@ impl App {
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
             }
+            Field::NoteTitle => self.update_note_title(),
             _ => {}
+        }
+    }
+
+    pub fn update_note_title(&mut self) {
+        let title = self.st.draft(Field::NoteTitle).trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let Some(id) = self.st.current_note().map(|n| n.id.clone()) else { return };
+        let now = util::now();
+        if let Some(n) = self.st.quick_notes.iter_mut().find(|n| n.id == id) {
+            if n.title != title {
+                n.body = notes::set_title(&n.body, &title);
+                let _ = notes::save(n, now);
+                self.dirty |= topic::QUICK_NOTES;
+            }
         }
     }
 

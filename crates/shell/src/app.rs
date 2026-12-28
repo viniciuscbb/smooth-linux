@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Backdrop, Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, Backend, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -22,7 +22,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
+use smooth_platform::{audio, keys, media, net, notify, phone, power, taskbar, tray, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -123,6 +123,7 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
+    pub phone: Sender<phone::Cmd>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
     pub light: Sender<power::Cmd>,
@@ -262,6 +263,8 @@ impl App {
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
+        st.quick_notes = smooth_core::notes::load_all(&file("notes"));
+        st.note_selected = st.quick_notes.first().map(|n| n.id.clone());
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
@@ -269,6 +272,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
+            phone: phone::start(link.post(Msg::Phone)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes)),
@@ -541,7 +545,13 @@ impl App {
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [
+            self.st.volume_until,
+            self.st.app_volume.as_ref().map(|v| v.until),
+            self.st.toast.as_ref().map(|t| t.until),
+            self.st.code.as_ref().map(|c| c.until),
+            self.st.shot.map(|s| s.until),
+        ];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -604,6 +614,9 @@ impl App {
             }
             Tick::Pill => {
                 let now = Instant::now();
+                if self.st.app_volume.as_ref().is_some_and(|v| v.until <= now) {
+                    self.st.app_volume = None;
+                }
                 if self.st.toast.as_ref().is_some_and(|t| t.until <= now) {
                     self.st.toast = None;
                 }
@@ -980,8 +993,9 @@ impl App {
                 let mine = matches!(&self.grab, crate::input::Grab::Slide(Slide::Volume | Slide::App(_), ..));
                 if !mine && st.sound != s {
                     let turned = st.sound.device == s.device && (st.sound.volume, st.sound.muted) != (s.volume, s.muted);
+                    let sessions_changed = st.sound.sessions != s.sessions;
                     st.sound = s;
-                    self.dirty |= topic::SOUND;
+                    self.dirty |= topic::SOUND | if sessions_changed { topic::APPS } else { 0 };
                     if turned && self.bubble.1.volume(Instant::now()) {
                         self.instead_of_bubble();
                     }
@@ -992,6 +1006,16 @@ impl App {
                     st.net = n;
                     self.dirty |= topic::NET;
                 }
+            }
+            Msg::Phone(p) => {
+                if st.phone != p {
+                    st.phone = p;
+                    self.dirty |= topic::PHONE;
+                }
+            }
+            Msg::PhoneFile(dev_id, path) => {
+                let _ = self.to.phone.send(phone::Cmd::SendFile(dev_id, path));
+                self.say(tr("Phone"), tr("Sending file to phone…"));
             }
             Msg::Screens(v) => {
                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
@@ -1320,11 +1344,17 @@ impl App {
     }
     pub fn restyle(&mut self) {
         let mode = self.backdrop_mode();
+        let want_gpu = self.st.cfg.look.renderer == Backend::Gpu;
+        let mut active_gpu: Option<String> = None;
         wins::LIVE_WATCH.store(mode == Backdrop::Live, Relaxed);
         for s in &mut self.screens {
+            if let Some(name) = s.sync_gpu(want_gpu) {
+                active_gpu = Some(name);
+            }
             let wall = self.walls.get(&s.m.id).filter(|_| mode != Backdrop::Solid);
             let _ = s.restyle(&self.st, self.motion, mode, wall);
         }
+        self.st.gpu_renderer = active_gpu;
         if mode == Backdrop::Live {
             self.capture_backdrop(true);
         } else {
@@ -1683,7 +1713,9 @@ impl App {
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now);
-        st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        st.volume_until.is_some_and(|t| t > now)
+            || st.app_volume.as_ref().is_some_and(|v| v.until > now)
+            || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -1851,9 +1883,21 @@ impl App {
                 }
             }
             What::Clips => self.open_clips(),
+            What::Notes => {
+                self.st.quick_notes = smooth_core::notes::load_all(&file("notes"));
+                if self.st.current_note().is_none() {
+                    self.st.note_selected = self.st.quick_notes.first().map(|n| n.id.clone());
+                }
+                let title = self.st.current_note().map_or(String::new(), |n| n.title.clone());
+                self.st.drafts.insert(Field::NoteTitle, TextBox::new(&title));
+                self.st.drafts.insert(Field::NoteSearch, TextBox::default());
+                self.st.drafts.insert(Field::NoteLine, TextBox::default());
+                self.set_field(Some(Field::NoteLine));
+            }
             What::Home => {
                 self.st.day = self.st.today();
                 self.st.now = util::local_now();
+                self.st.quick_notes = smooth_core::notes::load_all(&file("notes"));
             }
             What::Quick(q) => {
                 let _ = self.to.power.send(power::Pick::Refresh);
@@ -1871,6 +1915,11 @@ impl App {
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Phone) => {
+                self.st.phone_reply = None;
+                let _ = self.to.phone.send(phone::Cmd::Watch(true));
+                let _ = self.to.phone.send(phone::Cmd::Refresh);
+            }
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
@@ -1907,6 +1956,8 @@ impl App {
             self.set(|c| c.general.welcomed = true);
         }
         let _ = self.to.audio.send(audio::Cmd::Watch(false));
+        let _ = self.to.phone.send(phone::Cmd::Watch(false));
+        self.st.phone_reply = None;
         self.focus = None;
         self.soft = false;
         self.switch_cursor = None;

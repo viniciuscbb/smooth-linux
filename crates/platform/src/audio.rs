@@ -1,4 +1,5 @@
-//! PipeWire / WirePlumber audio control (`wpctl` + single-shot `pw-dump`) with real per-app mixer support.
+//! PipeWire / WirePlumber audio control (`wpctl` + single-shot `pw-dump`) with live per-app
+//! stream tracking, zero-subprocess volume reading from `pw-dump` Props, and per-app dock scroll control.
 use crate::Post;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
@@ -16,6 +17,8 @@ pub struct Device {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub exe: String,
+    pub name: String,
+    pub pid: u32,
     pub volume: f32,
     pub muted: bool,
     pub playing: bool,
@@ -37,6 +40,7 @@ pub enum Cmd {
     ToggleMute,
     Device(String),
     Session(String, f32),
+    SessionStep(String, i32),
     SessionMute(String, bool),
     Watch(bool),
 }
@@ -62,6 +66,34 @@ fn get_volume(target: &str) -> (f32, bool) {
     parse_wpctl_volume(&out)
 }
 
+/// Extract perceptual volume (0.0..=1.0) and mute state directly from PipeWire node `info.params.Props`.
+/// PipeWire stores linear channel amplitude in `channelVolumes` / `volume`, which WirePlumber maps
+/// to the perceptual slider via cube-root (`cbrt`).
+fn parse_props_volume(v: &serde_json::Value) -> Option<(f32, bool)> {
+    let arr = v["info"]["params"]["Props"].as_array()?;
+    let mut vol: Option<f32> = None;
+    let mut muted: Option<bool> = None;
+    for entry in arr {
+        if let Some(m) = entry.get("mute").and_then(|x| x.as_bool()) {
+            muted = Some(m);
+        }
+        if let Some(ch) = entry.get("channelVolumes").and_then(|x| x.as_array()) {
+            let max_lin = ch.iter().filter_map(|x| x.as_f64()).fold(None::<f32>, |acc, x| {
+                let f = (x as f32).max(0.0);
+                Some(acc.map_or(f, |a| a.max(f)))
+            });
+            if let Some(lin) = max_lin {
+                vol = Some(lin.cbrt().clamp(0.0, 1.0));
+            }
+        } else if vol.is_none() {
+            if let Some(lin) = entry.get("volume").and_then(|x| x.as_f64()) {
+                vol = Some((lin as f32).max(0.0).cbrt().clamp(0.0, 1.0));
+            }
+        }
+    }
+    vol.map(|v| (v, muted.unwrap_or(false)))
+}
+
 struct PwSnapshot {
     default_id: String,
     devices: Vec<Device>,
@@ -69,13 +101,8 @@ struct PwSnapshot {
     stream_ids: HashMap<String, Vec<u32>>,
 }
 
-/// Read sinks and (when the mixer is open) per-app output streams in a single `pw-dump` call.
-fn pw_snapshot(include_sessions: bool) -> Option<PwSnapshot> {
-    let out = Command::new("pw-dump").stderr(Stdio::null()).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let vals = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).ok()?;
+fn parse_pw_dump(bytes: &[u8], fallback_wpctl: bool) -> Option<PwSnapshot> {
+    let vals = serde_json::from_slice::<Vec<serde_json::Value>>(bytes).ok()?;
     let mut default_name = String::new();
     for v in &vals {
         if v["type"].as_str() == Some("PipeWire:Interface:Metadata") {
@@ -118,33 +145,67 @@ fn pw_snapshot(include_sessions: bool) -> Option<PwSnapshot> {
                 }
                 devices.push(Device { id, name, headphones });
             }
-            "Stream/Output/Audio" if include_sessions => {
+            "Stream/Output/Audio" => {
                 let Some(id) = v["id"].as_u64().map(|n| n as u32) else { continue };
+                let app_name = props["application.name"].as_str().unwrap_or("").to_string();
                 let exe = props["application.process.binary"]
                     .as_str()
-                    .or_else(|| props["application.name"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!app_name.is_empty()).then_some(app_name.as_str()))
                     .unwrap_or("")
                     .to_string();
                 if exe.is_empty() {
                     continue;
                 }
+                let pid = props["application.process.id"]
+                    .as_u64()
+                    .or_else(|| props["application.process.id"].as_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(0) as u32;
                 let playing = v["info"]["state"].as_str() == Some("running");
-                let (vol, muted) = wpctl(&["get-volume", &id.to_string()])
-                    .map(|s| parse_wpctl_volume(&s))
-                    .unwrap_or((1.0, false));
+                let (vol, muted) = parse_props_volume(v).unwrap_or_else(|| {
+                    if fallback_wpctl {
+                        wpctl(&["get-volume", &id.to_string()])
+                            .map(|s| parse_wpctl_volume(&s))
+                            .unwrap_or((1.0, false))
+                    } else {
+                        (1.0, false)
+                    }
+                });
                 stream_ids.entry(exe.clone()).or_default().push(id);
                 if let Some(ex) = sessions.iter_mut().find(|s| s.exe == exe) {
                     ex.playing |= playing;
                     ex.volume = ex.volume.max(vol);
                     ex.muted &= muted;
+                    if ex.pid == 0 && pid != 0 {
+                        ex.pid = pid;
+                    }
+                    if ex.name.is_empty() && !app_name.is_empty() {
+                        ex.name = app_name;
+                    }
                 } else {
-                    sessions.push(Session { exe, volume: vol, muted, playing });
+                    sessions.push(Session {
+                        exe,
+                        name: app_name,
+                        pid,
+                        volume: vol,
+                        muted,
+                        playing,
+                    });
                 }
             }
             _ => {}
         }
     }
     Some(PwSnapshot { default_id, devices, sessions, stream_ids })
+}
+
+/// Read sinks and per-app output streams in a single `pw-dump` call.
+fn pw_snapshot() -> Option<PwSnapshot> {
+    let out = Command::new("pw-dump").stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_pw_dump(&out.stdout, true)
 }
 
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
@@ -203,6 +264,30 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                             }
                         }
                     }
+                    Cmd::SessionStep(exe, delta_pct) => {
+                        if let Some(ids) = stream_ids.get(&exe) {
+                            let sign = if delta_pct >= 0 {
+                                format!("{}%+", delta_pct)
+                            } else {
+                                format!("{}%-", -delta_pct)
+                            };
+                            for id in ids {
+                                let sid = id.to_string();
+                                let _ = wpctl(&["set-volume", "-l", "1.0", &sid, &sign]);
+                                if delta_pct > 0 {
+                                    let _ = wpctl(&["set-mute", &sid, "0"]);
+                                }
+                            }
+                            if let Some(s) = cached_sessions.iter_mut().find(|s| s.exe == exe) {
+                                s.volume = (s.volume + delta_pct as f32 / 100.0).clamp(0.0, 1.0);
+                                if delta_pct > 0 {
+                                    s.muted = false;
+                                }
+                            }
+                        } else {
+                            force_pw = true;
+                        }
+                    }
                     Cmd::SessionMute(exe, m) => {
                         if let Some(ids) = stream_ids.get(&exe) {
                             let flag = if m { "1" } else { "0" };
@@ -218,8 +303,6 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         watch = w;
                         if w {
                             force_pw = true;
-                        } else {
-                            cached_sessions.clear();
                         }
                     }
                     Cmd::Refresh => {
@@ -228,22 +311,22 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
             let (volume, muted) = get_volume("@DEFAULT_AUDIO_SINK@");
-            // When idle, refresh PipeWire topology every 20 s; when mixer is open, refresh every cycle.
-            let pw_stale = if watch {
-                last_pw.elapsed() >= Duration::from_millis(1100)
+            // Keep per-app audio streams fresh for dock audio indicators & wheel scrolling with minimal cost.
+            let pw_interval = if watch {
+                Duration::from_millis(1100)
+            } else if !cached_sessions.is_empty() {
+                Duration::from_millis(2200)
             } else {
-                last_pw.elapsed() >= Duration::from_secs(20)
+                Duration::from_secs(4)
             };
-            if force_pw || pw_stale {
+            if force_pw || last_pw.elapsed() >= pw_interval {
                 force_pw = false;
                 last_pw = Instant::now();
-                if let Some(snap) = pw_snapshot(watch) {
+                if let Some(snap) = pw_snapshot() {
                     cached_device = snap.default_id;
                     cached_devices = snap.devices;
                     cached_sessions = snap.sessions;
-                    if watch {
-                        stream_ids = snap.stream_ids;
-                    }
+                    stream_ids = snap.stream_ids;
                 }
             }
             let now = Sound {
@@ -251,13 +334,13 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 muted,
                 device: cached_device.clone(),
                 devices: cached_devices.clone(),
-                sessions: if watch { cached_sessions.clone() } else { vec![] },
+                sessions: cached_sessions.clone(),
             };
             if now != last {
                 last = now.clone();
                 post(now);
             }
-            let wait = if watch { Duration::from_millis(1200) } else { Duration::from_secs(3) };
+            let wait = if watch { Duration::from_millis(1100) } else { Duration::from_millis(2200) };
             match rx.recv_timeout(wait) {
                 Ok(c) => cmd = Some(c),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -293,4 +376,60 @@ pub fn listen(_app: String, post: Post<[f32; BANDS]>) {
 
 pub fn stop_listening() {
     LISTENING.fetch_add(1, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pipewire_streams_and_cubic_volume() {
+        let json = br#"[
+            {
+                "id": 30,
+                "type": "PipeWire:Interface:Metadata",
+                "metadata": [{"key": "default.audio.sink", "value": {"name": "alsa_out.1"}}]
+            },
+            {
+                "id": 42,
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "node.name": "alsa_out.1",
+                        "node.description": "Sony WH-1000XM5 Headphones"
+                    }
+                }
+            },
+            {
+                "id": 99,
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Output/Audio",
+                        "application.name": "Spotify",
+                        "application.process.binary": "spotify",
+                        "application.process.id": "12345"
+                    },
+                    "params": {
+                        "Props": [
+                            {"mute": false, "channelVolumes": [0.512, 0.512]}
+                        ]
+                    }
+                }
+            }
+        ]"#;
+        let snap = parse_pw_dump(json, false).unwrap();
+        assert_eq!(snap.default_id, "42");
+        assert_eq!(snap.devices.len(), 1);
+        assert!(snap.devices[0].headphones);
+        assert_eq!(snap.sessions.len(), 1);
+        let s = &snap.sessions[0];
+        assert_eq!(s.exe, "spotify");
+        assert_eq!(s.name, "Spotify");
+        assert_eq!(s.pid, 12345);
+        assert!(s.playing);
+        assert!(!s.muted);
+        assert!((s.volume - 0.8).abs() < 0.01);
+        assert_eq!(snap.stream_ids.get("spotify"), Some(&vec![99]));
+    }
 }

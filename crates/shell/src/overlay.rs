@@ -54,7 +54,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 /// The island that normally expands, even when the panel is set to float.
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
-        What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        What::Home | What::Start | What::Code | What::Clips | What::Notes | What::Shot | What::Update => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
         _ => None,
     }
@@ -177,6 +177,7 @@ pub struct Overlay {
     hide_at: Option<Instant>,
     prev_bounds: Option<(i32, i32, u32, u32)>,
     needs_present: bool,
+    gpu: Option<smooth_compose::gpu::GpuSurface>,
 }
 
 impl Overlay {
@@ -238,6 +239,7 @@ impl Overlay {
             hide_at: None,
             prev_bounds: None,
             needs_present: true,
+            gpu: None,
         };
         win::visible(show, true);
         win::visible(input, true);
@@ -1006,15 +1008,46 @@ impl Overlay {
     pub fn needs_present(&self) -> bool {
         self.needs_present
     }
+    /// Enable or disable the optional OpenGL ES 2.0 / EGL GPU compositor on this monitor's overlay.
+    /// Returns the active GPU renderer name if hardware acceleration is live, or `None` when using CPU.
+    pub fn sync_gpu(&mut self, enable: bool) -> Option<String> {
+        if enable {
+            if self.gpu.is_none() && self.show != 0 && self.m.w > 0 && self.m.h > 0 {
+                if let Ok(surf) = smooth_compose::gpu::GpuSurface::new(
+                    self.show as u32,
+                    win::visual32(),
+                    self.m.w as u32,
+                    self.m.h as u32,
+                ) {
+                    self.gpu = Some(surf);
+                    self.prev_bounds = None;
+                    self.needs_present = true;
+                }
+            }
+            self.gpu.as_ref().map(|g| g.renderer_name().to_string())
+        } else {
+            if self.gpu.take().is_some() {
+                win::clear_rect(self.show, 0, 0, self.m.w.max(0) as u32, self.m.h.max(0) as u32);
+                self.prev_bounds = None;
+                self.needs_present = true;
+            }
+            None
+        }
+    }
+
     /// Composite only the dirty bounding box (union of current and previous visible bounds)
-    /// and blit it to the X11 overlay window.
+    /// and blit it to the X11 overlay window — or render directly via EGL/OpenGL ES when enabled.
     pub fn present(&mut self, now: Instant, force: bool) {
         if self.m.w <= 0 || self.m.h <= 0 {
             self.needs_present = false;
             return;
         }
         if self.side == Side::Gone && self.hide_at.is_none() {
-            if let Some((ox, oy, ow, oh)) = self.prev_bounds.take() {
+            if let Some(gpu) = self.gpu.as_mut() {
+                if self.prev_bounds.take().is_some() || force {
+                    let _ = gpu.clear();
+                }
+            } else if let Some((ox, oy, ow, oh)) = self.prev_bounds.take() {
                 win::clear_rect(self.show, ox, oy, ow, oh);
             }
             self.needs_present = false;
@@ -1050,6 +1083,15 @@ impl Overlay {
             Backdrop::Wallpaper => self.bg_wall.as_deref(),
             Backdrop::Live => self.bg_live.as_deref(),
         };
+        if let Some(gpu) = self.gpu.as_mut() {
+            if gpu.render(&self.root, bg, &live_thumbs, now) {
+                self.prev_bounds = cur;
+                self.needs_present = anim;
+                return;
+            }
+            // GPU swap/bind failed (e.g. driver reset): drop GPU surface and fall back cleanly to CPU.
+            self.gpu = None;
+        }
         let dirty = union_region(cur, self.prev_bounds);
         if let Some((dx, dy, dw, dh)) = dirty {
             let show = self.show;
@@ -1089,6 +1131,7 @@ fn union_region(a: Option<(i32, i32, u32, u32)>, b: Option<(i32, i32, u32, u32)>
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.gpu = None;
         self.thumbs.clear();
         self.strip = None;
         crate::uia::forget(self.input);

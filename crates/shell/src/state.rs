@@ -7,6 +7,7 @@ use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::ics::Event;
+use smooth_core::notes::QuickNote;
 use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
@@ -29,6 +30,8 @@ pub enum What {
     Code,
     /// What was copied, to choose from.
     Clips,
+    /// Quick Markdown / TXT notes workspace.
+    Notes,
     /// The screenshot that was just taken.
     Shot,
     /// A new version, and what is new in it.
@@ -96,6 +99,7 @@ pub enum Tab {
     #[default]
     Stash,
     Todo,
+    QuickNotes,
     Notes,
 }
 
@@ -103,6 +107,11 @@ pub enum Tab {
 pub enum Field {
     Search,
     Todo,
+    QuickNote,
+    NoteSearch,
+    NoteTitle,
+    NoteLine,
+    PhoneReply,
     Agenda,
     Timer,
     WifiPassword,
@@ -230,6 +239,25 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    PhoneSelect(String),
+    PhoneRefresh,
+    PhoneRing(String),
+    PhonePing(String),
+    PhoneClipboard(String),
+    PhoneSendFile(String),
+    PhoneDismiss(String, String),
+    PhoneReplyStart(String, String),
+    PhoneOpenApp,
+    QuickNoteNew,
+    QuickNoteSelect(String),
+    QuickNotePin(String),
+    QuickNoteDelete(String),
+    QuickNoteCheck(String, usize),
+    QuickNoteDelLine(String, usize),
+    QuickNoteInsertPrefix(String),
+    QuickNoteCopy(String),
+    QuickNoteOpenExt(String),
+    QuickNotesFolder,
     Quit,
     RestartExplorer,
 }
@@ -329,11 +357,23 @@ pub struct Shot {
     pub away: bool,
 }
 
+/// Temporary per-app volume HUD shown in the pill while scrolling a dock app icon.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppVolume {
+    pub id: String,
+    pub exe: String,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub until: Instant,
+}
+
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
+    AppVolume,
     Volume,
     Toast,
     Shot,
@@ -396,7 +436,17 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
+    pub app_volume: Option<AppVolume>,
     pub tray: Vec<os::tray::Icon>,
+
+    pub phone: os::phone::PhoneState,
+    pub phone_selected: Option<String>,
+    pub phone_reply: Option<(String, String)>,
+
+    pub quick_notes: Vec<QuickNote>,
+    pub note_selected: Option<String>,
+    /// Active OpenGL ES GPU renderer name when the optional GPU backend is running.
+    pub gpu_renderer: Option<String>,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
@@ -482,7 +532,14 @@ impl State {
             code: None,
             shot: None,
             volume_until: None,
+            app_volume: None,
             tray: vec![],
+            phone: Default::default(),
+            phone_selected: None,
+            phone_reply: None,
+            quick_notes: vec![],
+            note_selected: None,
+            gpu_renderer: None,
             weather: None,
             towns: vec![],
             events: vec![],
@@ -595,7 +652,11 @@ impl State {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
-        if self.volume_until.is_some_and(|t| t > now) {
+        let app_vol = self.app_volume.as_ref().map(|v| v.until).filter(|t| *t > now);
+        let sys_vol = self.volume_until.filter(|t| *t > now);
+        if app_vol.is_some() && app_vol >= sys_vol {
+            Pill::AppVolume
+        } else if sys_vol.is_some() {
             Pill::Volume
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
@@ -659,6 +720,73 @@ impl State {
     pub fn unread(&self) -> usize {
         self.notes.len()
     }
+    /// Match a dock app `task_id` to its active PipeWire audio stream (by PID first, then binary/name).
+    pub fn app_audio(&self, task_id: &str) -> Option<&os::audio::Session> {
+        if self.sound.sessions.is_empty() {
+            return None;
+        }
+        let norm = |s: &str| -> String {
+            let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+            let stem = base.strip_suffix(".desktop").unwrap_or(base);
+            let stem = stem.strip_suffix(".exe").unwrap_or(stem);
+            stem.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+        };
+        let pids: Vec<u32> = self
+            .wins
+            .iter()
+            .filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == task_id) && w.pid != 0)
+            .map(|w| w.pid)
+            .collect();
+        // 1) Exact PID match (best for Electron/Flatpak/browsers).
+        if let Some(s) = self
+            .sound
+            .sessions
+            .iter()
+            .filter(|s| s.pid != 0 && pids.contains(&s.pid))
+            .max_by_key(|s| s.playing)
+        {
+            return Some(s);
+        }
+        // 2) Normalized exe/aumid/app-name match.
+        let mut keys = vec![norm(task_id), norm(&self.app_name(task_id))];
+        if let Some(a) = self.app(task_id) {
+            keys.push(norm(&a.target));
+        }
+        for w in self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == task_id)) {
+            if !w.exe.is_empty() {
+                keys.push(norm(&w.exe));
+            }
+            if !w.aumid.is_empty() {
+                keys.push(norm(&w.aumid));
+            }
+        }
+        keys.retain(|k| k.len() >= 3);
+        self.sound
+            .sessions
+            .iter()
+            .filter(|s| {
+                let se = norm(&s.exe);
+                let sn = norm(&s.name);
+                keys.iter().any(|k| {
+                    (!se.is_empty() && (se == *k || se.contains(k.as_str()) || k.contains(se.as_str())))
+                        || (!sn.is_empty() && (sn == *k || sn.contains(k.as_str()) || k.contains(sn.as_str())))
+                })
+            })
+            .max_by_key(|s| s.playing)
+    }
+    /// Selected Markdown quick note, or the first one if none is selected.
+    pub fn current_note(&self) -> Option<&QuickNote> {
+        if let Some(id) = self.note_selected.as_deref() {
+            if let Some(n) = self.quick_notes.iter().find(|n| n.id == id) {
+                return Some(n);
+            }
+        }
+        self.quick_notes.first()
+    }
+    /// Active Android device from KDE Connect / GSConnect.
+    pub fn active_phone(&self) -> Option<&os::phone::PhoneDevice> {
+        self.phone.active(self.phone_selected.as_deref())
+    }
 }
 
 #[cfg(test)]
@@ -712,5 +840,22 @@ mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn app_audio_matches_by_pid_and_name_and_drives_pill() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.wins.push(os::wins::Win { hwnd: 100, title: "Spotify".into(), aumid: "spotify.desktop".into(), exe: "/usr/bin/spotify".into(), pid: 4242, minimized: false, monitor: 1 });
+        st.owner.insert(100, "spotify.desktop".into());
+        st.sound.sessions.push(os::audio::Session { exe: "chromium".into(), name: "Spotify".into(), pid: 4242, volume: 0.65, muted: false, playing: true });
+        assert_eq!(st.app_audio("spotify.desktop").map(|s| s.pid), Some(4242));
+        st.app_volume = Some(AppVolume {
+            id: "spotify.desktop".into(),
+            exe: "chromium".into(),
+            name: "Spotify".into(),
+            volume: 0.70,
+            muted: false,
+            until: Instant::now() + Duration::from_secs(2),
+        });
+        assert_eq!(st.pill(), Pill::AppVolume);
     }
 }

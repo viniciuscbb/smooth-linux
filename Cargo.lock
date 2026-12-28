@@ -1608,6 +1608,7 @@ name = "smooth-compose"
 version = "0.6.0"
 dependencies = [
  "cosmic-text",
+ "libc",
  "smooth-motion",
  "smooth-shapes",
  "tiny-skia",

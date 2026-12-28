@@ -102,6 +102,14 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
+        Island::Phone => match st.active_phone() {
+            Some(d) if d.reachable => match d.battery {
+                Some(b) => format!("{} · {}", d.name, smooth_core::i18n::percent(b)),
+                None => d.name.clone(),
+            },
+            Some(d) => format!("{} · {}", d.name, tr("Offline")),
+            None => tr("No phone connected").into(),
+        },
         _ => String::new(),
     }
 }
@@ -128,6 +136,13 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
+            Pill::AppVolume => {
+                let v = st.app_volume.as_ref()?;
+                (
+                    format!("{} {}", if v.muted { tr("Unmute") } else { tr("Mute") }, v.name),
+                    Act::MuteApp(v.exe.clone(), !v.muted),
+                )
+            }
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
@@ -139,6 +154,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Phone => w("Phone"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
@@ -440,6 +456,34 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.gap(5.0);
             return;
         }
+        Island::Phone => match st.active_phone() {
+            Some(d) if d.reachable => {
+                let bcol = super::phone::battery_color(&c, d);
+                let unread = st.phone.notes.iter().any(|n| n.device_id == d.id);
+                if let Some(pct) = d.battery {
+                    f.add(24.0, |ui, r| {
+                        ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, pct as f32 / 100.0, bcol, c.track);
+                        ui.p.icon(if d.charging { g::BOLT } else { g::PHONE }, r, 10.5, if d.charging { bcol } else { c.dim });
+                    });
+                    f.gap(7.0);
+                    f.sized(&smooth_core::i18n::percent(pct), "100%", 13.0, 600, c.text);
+                } else {
+                    f.icon(g::PHONE, 15.0, c.accent);
+                    f.gap(7.0);
+                    let w = f.sh.measure(&d.name, 12.5, 600, None).0.min(92.0).ceil() + 1.0;
+                    f.add(w, |ui, r| ui.text(&d.name, r, 12.5, 600, c.text));
+                }
+                if unread {
+                    f.gap(6.0);
+                    f.add(6.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.0, c.accent));
+                }
+            }
+            _ => {
+                f.icon(g::PHONE, 14.5, c.dim);
+                f.gap(6.0);
+                f.text(tr("Phone"), 12.5, 400, c.dim);
+            }
+        },
         _ => {}
     }
     f.gap(14.0);
@@ -462,7 +506,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(5.0);
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
-        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
+        ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true, audio: None });
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
@@ -474,10 +518,17 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
+            let stream = st.app_audio(&t.id);
+            let audio_badge = stream.filter(|s| s.playing || s.muted).map(|s| s.muted);
+            let tip = match stream.filter(|s| s.playing || s.muted) {
+                Some(s) if s.muted => format!("{name} · {}", tr("Muted")),
+                Some(s) => format!("{name} · {}", percent(s.volume)),
+                None => name.clone(),
+            };
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-            s.tip = Some(name.clone());
+            s.tip = Some(tip);
             s.drag = Some(t.id.clone());
             s.pic = s.drag.clone();
             let icon = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - 1.0, icon, icon);
@@ -486,7 +537,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
             };
-            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
+            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true, audio: audio_badge });
             if !t.windows.is_empty() {
                 let w = if on {
                     16.0
@@ -502,7 +553,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 } else {
                     c.faint
                 };
-                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false, audio: None });
             }
         });
     }
@@ -703,6 +754,39 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(10.0);
             f.icon(if k.copied { g::CHECK } else { g::COPY }, 14.0, if k.copied { c.good } else { c.dim });
             f.gap(18.0);
+        }
+        Pill::AppVolume => {
+            let Some(av) = &st.app_volume else { return };
+            let v = if av.muted { 0.0 } else { av.volume };
+            let glyph = if av.muted {
+                g::MUTE
+            } else {
+                match (v * 100.0) as u32 {
+                    0 => g::VOLUME[0],
+                    1..=33 => g::VOLUME[1],
+                    34..=66 => g::VOLUME[2],
+                    _ => g::VOLUME[3],
+                }
+            };
+            f.gap(10.0);
+            f.add(28.0, |ui, r| {
+                let key = st.cfg.bar.icons.get(&av.id).unwrap_or(&av.id);
+                ui.picture(&IconRef::App(key.clone()), r.center(26.0, 26.0));
+            });
+            f.gap(10.0);
+            f.add(142.0, |ui, r| {
+                ui.text(&av.name, rect(r.x, 7.0, r.w, 17.0), 12.2, 600, c.text);
+                let b = rect(r.x, 29.0, r.w, 6.0);
+                ui.p.fill(b, 3.0, c.track);
+                let fill_w = (b.w * v).max(if v > 0.0 { 6.0 } else { 0.0 });
+                ui.p.fill(rect(b.x, b.y, fill_w, b.h), 3.0, if av.muted { c.dim } else { c.accent });
+            });
+            f.gap(10.0);
+            f.icon(glyph, 15.0, if av.muted { c.dim } else { c.text });
+            f.gap(6.0);
+            let label = if av.muted { tr("Muted").to_string() } else { percent(v) };
+            f.sized(&label, "100%", 12.8, 600, if av.muted { c.dim } else { c.text });
+            f.gap(14.0);
         }
         Pill::Volume => {
             let v = if st.sound.muted { 0.0 } else { st.sound.volume };

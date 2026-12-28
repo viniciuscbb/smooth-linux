@@ -607,7 +607,20 @@ impl App {
     fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
-        let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if slot == Slot::Bar(Island::Apps) {
+            if let Some(Act::App(id)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, _)| s.act.clone()) {
+                if self.st.app_audio(&id).is_some() {
+                    self.turned += delta;
+                    let steps = self.turned / 60;
+                    if steps != 0 {
+                        self.turned -= steps * 60;
+                        self.app_volume_step(&id, steps * 3);
+                    }
+                    return;
+                }
+            }
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.
@@ -626,6 +639,28 @@ impl App {
         self.hover = None;
         self.point(n, Some((x, y)));
         self.point_clip();
+    }
+    /// Adjust one app's PipeWire stream volume when scrolling on its dock icon, with a pill HUD.
+    pub fn app_volume_step(&mut self, id: &str, delta_pct: i32) {
+        let Some(s) = self.st.app_audio(id) else { return };
+        let exe = s.exe.clone();
+        let new_vol = (s.volume + delta_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let muted = if delta_pct > 0 { false } else { s.muted };
+        for x in self.st.sound.sessions.iter_mut().filter(|x| x.exe == exe) {
+            x.volume = new_vol;
+            x.muted = muted;
+        }
+        let _ = self.to.audio.send(audio::Cmd::SessionStep(exe.clone(), delta_pct));
+        self.poke(id, crate::surface::Poke::Hop(3.0));
+        self.st.app_volume = Some(AppVolume {
+            id: id.into(),
+            exe,
+            name: self.st.app_name(id),
+            volume: new_vol,
+            muted,
+            until: Instant::now() + Duration::from_millis(1800),
+        });
+        self.dirty |= topic::SOUND | topic::PILL | topic::APPS;
     }
     /// Louder or quieter, and show how much.
     pub fn volume(&mut self, steps: i32) {
@@ -648,6 +683,7 @@ impl App {
         match self.panel()? {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Notes => Some(Field::NoteLine),
             _ => None,
         }
     }
@@ -780,6 +816,8 @@ impl App {
             Field::Town => self.later(Tick::Towns, 350),
             Field::Filter => self.filter_switcher(),
             Field::Clips => self.first_clip(),
+            Field::NoteSearch => self.dirty |= topic::QUICK_NOTES | topic::VIEW,
+            Field::NoteTitle => self.update_note_title(),
             _ => {}
         }
     }
@@ -802,10 +840,16 @@ impl App {
             VK_ESCAPE if menu => return self.close_menu(),
             VK_ESCAPE => {
                 match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {
+                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::NoteSearch) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
+                    }
+                    Some(Field::PhoneReply) => {
+                        self.st.phone_reply = None;
+                        self.st.drafts.remove(&Field::PhoneReply);
+                        self.set_field(None);
+                        self.dirty |= topic::PHONE | topic::VIEW;
                     }
                     Some(Field::WifiPassword) => {
                         self.set_field(None);

@@ -52,6 +52,13 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 // The way to them without a mouse to hover with.
                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
             }
+            if let Some(s) = st.app_audio(id) {
+                v.push(if s.muted {
+                    i(g::VOLUME[2], tr("Unmute app"), Act::MuteApp(s.exe.clone(), false))
+                } else {
+                    i(g::MUTE, tr("Mute app"), Act::MuteApp(s.exe.clone(), true))
+                });
+            }
             v.push(None);
             v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });

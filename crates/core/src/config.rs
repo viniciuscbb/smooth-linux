@@ -50,6 +50,7 @@ choice!(
     DiskShows { Free, Activity }
 );
 choice!(Glass { Live, Wallpaper, Solid });
+choice!(Backend { Cpu, Gpu });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
@@ -103,6 +104,7 @@ pub enum Island {
     Github,
     ScreenTime,
     Wallpaper,
+    Phone,
     Tray,
     ShowDesktop,
 }
@@ -120,6 +122,7 @@ impl Island {
         Island::Github,
         Island::ScreenTime,
         Island::Wallpaper,
+        Island::Phone,
         Island::Tray,
         Island::ShowDesktop,
     ];
@@ -169,6 +172,7 @@ pub struct General {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
+    pub renderer: Backend,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
     /// `#rrggbb`; empty follows the wallpaper.
@@ -234,6 +238,7 @@ pub struct Home {
     pub timer: bool,
     pub stash: bool,
     pub todo: bool,
+    pub notes: bool,
     pub notifications: bool,
     pub calendar: bool,
     pub focus_minutes: i64,
@@ -325,6 +330,7 @@ impl Default for Look {
         Self {
             theme: Theme::Auto,
             glass: Glass::Live,
+            renderer: Backend::Cpu,
             tint: 0.62,
             accent: String::new(),
             font: String::new(),
@@ -361,7 +367,7 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { media: true, timer: true, stash: true, todo: true, notes: true, notifications: true, calendar: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {

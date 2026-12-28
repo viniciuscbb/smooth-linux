@@ -120,7 +120,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, &a.id, s + known));
         }
     }
-    let commands: [(&'static str, char, Act); 13] = [
+    let commands: [(&'static str, char, Act); 15] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
@@ -129,6 +129,8 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Sign out", g::SIGN_OUT, Act::Session(Session::SignOut)),
         ("Focus", g::FOCUS, Act::Focus),
         ("Quick settings", g::SETTINGS, Act::Open(What::Quick(Quick::Main))),
+        ("Quick notes", g::NOTE, Act::Open(What::Notes)),
+        ("Phone", g::PHONE, Act::Open(What::Widget(smooth_core::config::Island::Phone))),
         ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Colour picker", g::PICKER, Act::ColorPicker),
@@ -154,6 +156,13 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
                 v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
             }
+        }
+    }
+    for n in &st.quick_notes {
+        if let Some(s) = search::score(q, &n.title).filter(|s| *s > 70) {
+            let snip = smooth_core::notes::snippet(&n.body);
+            let sub = if snip.is_empty() { tr("Quick notes").to_string() } else { snip };
+            v.push(hit(&n.title, &sub, IconRef::Glyph(g::NOTE), tr("Note"), Act::QuickNoteSelect(n.id.clone()), s - 35));
         }
     }
     if let Some(u) = search::as_url(q) {

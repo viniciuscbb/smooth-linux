@@ -20,6 +20,20 @@ pub fn file() -> Option<String> {
         .or_else(|| run("yad", &["--file", "--title=Choose image"]))
 }
 
+pub fn any_file() -> Option<String> {
+    let run = |bin: &str, args: &[&str]| -> Option<String> {
+        let out = Command::new(bin).args(args).stderr(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    run("zenity", &["--file-selection", "--title=Send file"])
+        .or_else(|| run("kdialog", &["--getopenfilename", "."]))
+        .or_else(|| run("yad", &["--file", "--title=Send file"]))
+}
+
 pub fn colour(link: &Link) {
     let link = link.clone();
     smooth_platform::util::thread("picker", move || {

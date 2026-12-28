@@ -6,6 +6,7 @@
 pub mod effect;
 pub mod gfx;
 pub mod glass;
+pub mod gpu;
 pub mod icons;
 pub mod painter;
 pub mod parts;

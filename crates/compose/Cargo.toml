@@ -13,3 +13,4 @@ smooth-motion.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true
 x11rb.workspace = true
+libc.workspace = true

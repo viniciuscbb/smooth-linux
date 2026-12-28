@@ -732,6 +732,11 @@ pub fn destroy(h: isize) {
     let _ = xs.conn.flush();
 }
 
+pub fn visual32() -> u32 {
+    let Ok(guard) = xstate().lock() else { return 0 };
+    guard.as_ref().map_or(0, |xs| xs.visual32)
+}
+
 pub fn nudge(_h: isize) {
     wake();
 }

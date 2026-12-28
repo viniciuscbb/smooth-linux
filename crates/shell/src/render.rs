@@ -95,6 +95,19 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.tab = Tab::Notes;
             What::Home
         }
+        "home-notes" => {
+            st.tab = Tab::QuickNotes;
+            What::Home
+        }
+        "notes-panel" => {
+            st.field = Some(Field::NoteLine);
+            What::Notes
+        }
+        "phone" => What::Widget(Island::Phone),
+        "phone-empty" => {
+            st.phone = Default::default();
+            What::Widget(Island::Phone)
+        }
         "start" => What::Start,
         "search" => {
             st.drafts.insert(Field::Search, TextBox::new("no"));
@@ -223,6 +236,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     "agents" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Working), agent("Release notes", Phase::Working)]),
                     "code" => {}
                     "volume" => st.volume_until = Some(soon),
+                    "app-volume" => {
+                        st.app_volume = Some(AppVolume {
+                            id: "MSEdge".into(),
+                            exe: "msedge".into(),
+                            name: "Microsoft Edge".into(),
+                            volume: 0.72,
+                            muted: false,
+                            until: soon,
+                        });
+                    }
                     "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true }),
                     _ => {}
                 }
@@ -349,7 +372,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             let mut sprites = vec![];
             for (i, s) in out.sprites.iter().enumerate() {
                 let (w, h) = ((s.r.w * scale * 1.5).ceil() as u32, (s.r.h * scale * 1.5).ceil() as u32);
-                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| draw_sprite(p, &st.pal, &s.draw, p.area()))?;
+                let bgra = gfx.offscreen(w, h, scale * 1.5, |p| draw_sprite(p, &st.pal, &s.draw, s.audio, p.area()))?;
                 let name = file(&format!("-{i}"));
                 os::image::save_png(&dir.join(&name), &Pixels { w, h, bgra })?;
                 sprites.push(serde_json::json!({ "key": s.key, "at": four(s.r), "file": name }));
@@ -412,7 +435,7 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
             p.stroke(r, q, 2.0, st.pal.accent);
         }
         for s in &out.sprites {
-            draw_sprite(p, &st.pal, &s.draw, s.r);
+            draw_sprite(p, &st.pal, &s.draw, s.audio, s.r);
         }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {
@@ -487,7 +510,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
+    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Phone, Island::Ai, Island::Disk, Island::ShowDesktop];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
@@ -581,14 +604,63 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sources: 2,
     });
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
-    let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
+    let ses = |exe: &str, name: &str, volume, muted| os::audio::Session { exe: exe.into(), name: name.into(), pid: 0, volume, muted, playing: true };
     st.sound = os::audio::Sound {
         volume: 0.62,
         muted: false,
         device: "a".into(),
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
-        sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
+        sessions: vec![
+            ses(r"C:\Windows\explorer.exe", "Explorer", 0.8, false),
+            ses(r"C:\Windows\notepad.exe", "Notepad", 0.4, true),
+            ses("Notes", "Notes", 0.72, false),
+            ses("", "", 0.5, false),
+        ],
     };
+    st.phone = os::phone::PhoneState {
+        backend: Some(os::phone::Backend::GsConnect),
+        devices: vec![
+            os::phone::PhoneDevice {
+                id: "pixel8".into(),
+                name: "Pixel 8 Pro".into(),
+                reachable: true,
+                paired: true,
+                battery: Some(84),
+                charging: true,
+                backend: os::phone::Backend::GsConnect,
+            },
+            os::phone::PhoneDevice {
+                id: "tab".into(),
+                name: "Galaxy Tab S9".into(),
+                reachable: false,
+                paired: true,
+                battery: Some(52),
+                charging: false,
+                backend: os::phone::Backend::GsConnect,
+            },
+        ],
+        notes: vec![
+            os::phone::PhoneNote {
+                id: "n1".into(),
+                device_id: "pixel8".into(),
+                app: "WhatsApp".into(),
+                title: "Lucas".into(),
+                text: "Já chegou no escritório? Trouxe o café!".into(),
+                reply_id: Some("r1".into()),
+                clearable: true,
+            },
+            os::phone::PhoneNote {
+                id: "n2".into(),
+                device_id: "pixel8".into(),
+                app: "Telegram".into(),
+                title: "Design Team".into(),
+                text: "Novos ícones do Smooth ficaram incríveis".into(),
+                reply_id: Some("r2".into()),
+                clearable: true,
+            },
+        ],
+    };
+    st.gpu_renderer = Some("Mesa Intel(R) Iris(R) Xe".into());
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
     let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
     st.net = os::net::Net {
@@ -644,6 +716,34 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     }
     st.stash.items[1].pinned = true;
     st.todos = [("Send the invoice", false), ("Water the plants", false), ("Book train tickets", true)].iter().map(|t| Todo { text: t.0.into(), done: t.1, day }).collect();
+    st.quick_notes = vec![
+        smooth_core::notes::QuickNote {
+            id: "release-checklist".into(),
+            path: std::path::PathBuf::from("/home/ada/.local/share/smooth/notes/release-checklist.md"),
+            title: "Smooth v0.7 Launch".into(),
+            body: "# Smooth v0.7 Launch\n## Core Features\n- [x] Per-app dock volume scroll & audio badge\n- [x] KDE Connect & GSConnect D-Bus bridge\n- [ ] Test OpenGL ES GPU backend on Intel & AMD\n- Review Portuguese translations\n> Plain .md files saved locally with zero lock-in\n`cargo build --release`".into(),
+            pinned: true,
+            updated: utc - 180,
+        },
+        smooth_core::notes::QuickNote {
+            id: "meeting".into(),
+            path: std::path::PathBuf::from("/home/ada/.local/share/smooth/notes/meeting.md"),
+            title: "Design Review".into(),
+            body: "# Design Review\n- Polish spring damping on morph panels\n- Keep icons aligned at 26px".into(),
+            pinned: false,
+            updated: utc - 4200,
+        },
+        smooth_core::notes::QuickNote {
+            id: "ideas".into(),
+            path: std::path::PathBuf::from("/home/ada/.local/share/smooth/notes/ideas.md"),
+            title: "Weekend Ideas".into(),
+            body: "# Weekend Ideas\n- [ ] Hike at the ridge\n- [ ] Bake sourdough bread".into(),
+            pinned: false,
+            updated: utc - 92000,
+        },
+    ];
+    st.note_selected = Some("release-checklist".into());
+    st.drafts.insert(Field::NoteTitle, TextBox::new("Smooth v0.7 Launch"));
     let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { title: t.into(), place: place.into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false };
     st.events = vec![ev("Design review", "Small room", 0, 990, 45), ev("Dinner with Ola", "", 0, 1140, 90), ev("Dentist", "", 2, 600, 30), ev("Release day", "", 4, 540, 60)];
     st.own = vec![OwnEvent { title: "Call the bank".into(), start: day.at(17 * 60 + 30) }];

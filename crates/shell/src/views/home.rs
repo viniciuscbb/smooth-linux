@@ -14,7 +14,11 @@ const LIST: f32 = 186.0;
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
-    [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notifications, Tab::Notes)].into_iter().filter(|t| t.0).map(|t| t.1).collect()
+    [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notes, Tab::QuickNotes), (h.notifications, Tab::Notes)]
+        .into_iter()
+        .filter(|t| t.0)
+        .map(|t| t.1)
+        .collect()
 }
 /// The tab on show; the chosen one may have been switched off.
 fn tab(st: &State) -> Option<Tab> {
@@ -93,6 +97,7 @@ pub fn draw(ui: &mut Ui) {
                 let (name, n) = match t {
                     Tab::Stash => (tr("Stash"), 0),
                     Tab::Todo => (tr("To do"), st.todos.iter().filter(|t| !t.done).count()),
+                    Tab::QuickNotes => (tr("Notes"), st.quick_notes.len()),
                     Tab::Notes => (tr("Notifications"), st.unread()),
                 };
                 (if n > 0 { format!("{name}  {n}") } else { name.to_string() }, t == on, Act::Tab(t))
@@ -105,12 +110,21 @@ pub fn draw(ui: &mut Ui) {
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
             list.cut_bottom(6.0);
+        } else if on == Tab::QuickNotes {
+            let mut bar = list.cut_bottom(36.0);
+            let open_btn = bar.cut_right(36.0);
+            ui.p.fill(open_btn, 12.0, c.card);
+            ui.icon_button(open_btn, g::WINDOW, tr("Open notes"), Act::Open(What::Notes)).tip = Some(tr("Open notes").into());
+            bar.cut_right(6.0);
+            ui.field(bar, Field::QuickNote, tr("Add line, # heading, or - [ ] task…"), Some(g::NOTE), 12.5);
+            list.cut_bottom(6.0);
         }
         let rows = rows(st, on);
         if rows == 0 {
             match on {
                 Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
                 Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
+                Tab::QuickNotes => ui.empty(list, g::NOTE, tr("No notes yet"), tr("Saved as plain Markdown files in your notes folder")),
                 Tab::Notes if st.notes_denied => {
                     ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::BELL, tr("The system is not sharing notifications"), tr("Allow access in system settings"));
                     let b = rect(list.cx() - 80.0, list.bottom() - 44.0, 160.0, 32.0);
@@ -258,6 +272,7 @@ fn rows(st: &State, t: Tab) -> usize {
     match t {
         Tab::Stash => st.stash.items.len(),
         Tab::Todo => st.todos.len(),
+        Tab::QuickNotes => st.quick_notes.len(),
         Tab::Notes => st.notes.len(),
     }
 }
@@ -265,6 +280,7 @@ fn row_height(t: Tab) -> f32 {
     match t {
         Tab::Stash => 46.0,
         Tab::Todo => 36.0,
+        Tab::QuickNotes => 48.0,
         Tab::Notes => 62.0,
     }
 }
@@ -331,6 +347,34 @@ pub fn body(ui: &mut Ui) {
                 ui.icon_button(r.cut_right(30.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::TodoDelete(i));
                 ui.text(&t.text, r, 13.0, 400, if t.done { c.faint } else { c.text });
             }
+        }
+        Tab::QuickNotes => {
+            for n in &st.quick_notes {
+                let mut r = a.cut_top(h);
+                let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
+                ui.spot(hit, &n.title, 12.0, Act::QuickNoteSelect(n.id.clone()));
+                r.cut_left(6.0);
+                let badge = r.cut_left(30.0).center(28.0, 28.0);
+                ui.p.fill(badge, 9.0, c.card);
+                ui.p.icon(g::NOTE, badge, 14.0, if n.pinned { c.accent } else { c.dim });
+                r.cut_left(10.0);
+                ui.icon_button(r.cut_right(30.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::QuickNoteDelete(n.id.clone()));
+                if n.pinned {
+                    ui.p.icon(g::PIN, r.cut_right(18.0), 11.5, c.accent);
+                }
+                ui.right(&ago(st, n.updated), r.cut_right(54.0), 11.5, 400, c.faint);
+                r.cut_right(6.0);
+                let snip = smooth_core::notes::snippet(&n.body);
+                if snip.is_empty() {
+                    ui.text(&n.title, r, 13.0, 600, c.text);
+                } else {
+                    ui.text(&n.title, rect(r.x, r.y + 5.0, r.w, 19.0), 13.0, 600, c.text);
+                    ui.text(&snip, rect(r.x, r.y + 24.0, r.w, 16.0), 11.5, 400, c.dim);
+                }
+            }
+            let [open, folder] = a.center(a.w.min(340.0), 28.0).columns(2, 8.0)[..] else { return };
+            ui.button(open, None, tr("Open notes"), Kind::Quiet, Act::Open(What::Notes));
+            ui.button(folder, None, tr("Open folder"), Kind::Quiet, Act::QuickNotesFolder);
         }
         Tab::Notes => {
             for n in &st.notes {
