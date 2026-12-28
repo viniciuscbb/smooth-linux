@@ -461,6 +461,7 @@ pub fn watch(post: Post<Change>) {
                 .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
         );
         let _ = conn.flush();
+        let mut last_moved = std::time::Instant::now() - std::time::Duration::from_secs(1);
         while let Ok(ev) = conn.wait_for_event() {
             match ev {
                 x11rb::protocol::Event::PropertyNotify(p) if p.state == Property::NEW_VALUE => {
@@ -470,11 +471,17 @@ pub fn watch(post: Post<Change>) {
                         post(Change::Foreground);
                     }
                 }
-                x11rb::protocol::Event::ConfigureNotify(_)
-                    if FOLLOW.load(std::sync::atomic::Ordering::Relaxed)
-                        || LIVE_WATCH.load(std::sync::atomic::Ordering::Relaxed) =>
+                // Ignore override-redirect windows (Smooth's own overlay `s.raise()`, tooltips, popups)
+                // and coalesce rapid ConfigureNotify bursts during fullscreen mode switches.
+                x11rb::protocol::Event::ConfigureNotify(cn)
+                    if !cn.override_redirect
+                        && (FOLLOW.load(std::sync::atomic::Ordering::Relaxed)
+                            || LIVE_WATCH.load(std::sync::atomic::Ordering::Relaxed)) =>
                 {
-                    post(Change::Moved);
+                    if last_moved.elapsed() >= std::time::Duration::from_millis(40) {
+                        last_moved = std::time::Instant::now();
+                        post(Change::Moved);
+                    }
                 }
                 _ => {}
             }

@@ -1013,32 +1013,50 @@ impl App {
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => {
                 self.after(Tick::Windows, 40);
-                if self.live_glass() {
-                    self.after(Tick::Backdrop, 15);
+                if self.live_glass() && !self.game {
+                    self.after(Tick::Backdrop, 30);
                 }
             }
             Msg::Windows(wins::Change::Foreground) => {
+                let was_game = self.game;
                 self.activated();
                 self.tray_foreground(false);
+                // Detect fullscreen games immediately BEFORE raising overlays or capturing XComposite,
+                // so Mutter's fullscreen unredirection is never interrupted and GPU readback never stalls.
+                let fs_mon = wins::fullscreen(self.st.active);
+                if fs_mon.is_some() || was_game {
+                    self.look_around();
+                }
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }
                 for s in &self.screens {
-                    if !self.covered.contains(&s.m.id) && !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                    let is_fs = fs_mon == Some(s.m.id) || self.covered.contains(&s.m.id);
+                    if !is_fs && !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
                         s.raise();
                     }
                 }
-                if self.live_glass() {
-                    self.capture_backdrop(false);
-                    self.after(Tick::Backdrop, 45);
+                if self.live_glass() && !self.game && fs_mon.is_none() {
+                    if was_game {
+                        // Brief grace period after leaving fullscreen so the game/compositor finishes
+                        // restoring desktop redirection before XComposite reads back pixels.
+                        self.after(Tick::Backdrop, 100);
+                    } else {
+                        self.capture_backdrop(false);
+                        self.after(Tick::Backdrop, 45);
+                    }
                 }
                 self.after(Tick::Look, 60);
             }
             Msg::Windows(wins::Change::Moved) => {
-                if self.live_glass() {
-                    self.after(Tick::Backdrop, 16);
+                if wins::fullscreen(self.st.active).is_some() {
+                    self.look_around();
+                } else {
+                    if self.live_glass() && !self.game {
+                        self.after(Tick::Backdrop, 30);
+                    }
+                    self.after(Tick::Look, 60);
                 }
-                self.after(Tick::Look, 60);
             }
             Msg::Windows(wins::Change::Bubble(h)) => {
                 self.bubble.0 = h;
@@ -1407,17 +1425,25 @@ impl App {
     }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
+        let user_on = !self.run.trial;
+        let on = user_on && !self.game;
+        let win_only = user_on && self.game && g.win_key;
+        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
+        let alt_tab = user_on && g.alt_tab;
+        // Persist user shortcut preferences separately from temporary game-mode suspension so
+        // entering/leaving fullscreen games never re-runs GNOME `gsettings` commands.
+        keys::USER_WIN.store(user_on && g.win_key, Relaxed);
+        keys::USER_CLIPS.store(user_on && clips, Relaxed);
+        keys::USER_NOTES.store(user_on && g.win_key && self.st.cfg.home.notifications, Relaxed);
+        keys::USER_ALT_TAB.store(alt_tab, Relaxed);
         keys::WIN_ONLY.store(win_only, Relaxed);
         keys::WIN.store(on && g.win_key, Relaxed);
-        let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
-        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
+        let any_user = user_on && (g.win_key || g.alt_tab || g.media_keys || clips);
+        if any_user {
             keys::start(self.link.post(Msg::Key));
             keys::sync();
         } else {
@@ -1582,10 +1608,11 @@ impl App {
             self.game = game;
             if game {
                 self.close(false);
-                self.take_keys();
-            } else {
-                self.take_over();
+                self.cancel(Tick::Backdrop);
             }
+            // Only update lightweight X11 passive key grabs (< 0.1 ms); never spawn synchronous
+            // `gnome-extensions` or `gsettings` subprocesses when entering or leaving a game.
+            self.take_keys();
             for s in &self.screens {
                 s.vanish(game);
             }
@@ -1640,8 +1667,8 @@ impl App {
                 let from = self.along(&self.screens[n]);
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
-                if side != Side::Gone && self.live_glass() {
-                    self.capture_backdrop(false);
+                if side != Side::Gone && self.live_glass() && !self.game {
+                    self.after(Tick::Backdrop, if self.covered.is_empty() { 40 } else { 100 });
                 }
             }
             if pointed {

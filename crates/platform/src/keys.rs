@@ -42,6 +42,12 @@ pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(true);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
+/// User-configured shortcut preferences (independent of temporary game-mode X11 grab suspension),
+/// so entering/exiting fullscreen games never spawns `gsettings` or forces GNOME Shell reloads.
+pub static USER_WIN: AtomicBool = AtomicBool::new(true);
+pub static USER_CLIPS: AtomicBool = AtomicBool::new(true);
+pub static USER_NOTES: AtomicBool = AtomicBool::new(false);
+pub static USER_ALT_TAB: AtomicBool = AtomicBool::new(false);
 
 static WAKE_PIPE: OnceLock<(i32, i32)> = OnceLock::new();
 static GNOME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -151,7 +157,7 @@ pub(crate) fn strip_gvariant_binding(raw: &str, needle: &str) -> Option<String> 
     }
 }
 
-fn claim_key(saved: &mut HashMap<String, String>, schema: &str, key: &str, target: &str) {
+fn claim_key(saved: &mut HashMap<String, String>, dirty: &mut bool, schema: &str, key: &str, target: &str) {
     let id = format!("{schema}|{key}");
     if saved.contains_key(&id) {
         let _ = crate::util::gsettings_set(schema, key, target);
@@ -164,11 +170,11 @@ fn claim_key(saved: &mut HashMap<String, String>, schema: &str, key: &str, targe
         return;
     }
     saved.insert(id, orig);
-    save_gnome_map(saved);
+    *dirty = true;
     let _ = crate::util::gsettings_set(schema, key, target);
 }
 
-fn claim_strip(saved: &mut HashMap<String, String>, schema: &str, key: &str, needle: &str) {
+fn claim_strip(saved: &mut HashMap<String, String>, dirty: &mut bool, schema: &str, key: &str, needle: &str) {
     let id = format!("{schema}|{key}");
     let current = saved
         .get(&id)
@@ -178,20 +184,20 @@ fn claim_strip(saved: &mut HashMap<String, String>, schema: &str, key: &str, nee
     let Some(updated) = strip_gvariant_binding(&orig, needle) else { return };
     if !saved.contains_key(&id) {
         saved.insert(id, orig);
-        save_gnome_map(saved);
+        *dirty = true;
     }
     let _ = crate::util::gsettings_set(schema, key, &updated);
 }
 
-fn release_key(saved: &mut HashMap<String, String>, schema: &str, key: &str) {
+fn release_key(saved: &mut HashMap<String, String>, dirty: &mut bool, schema: &str, key: &str) {
     let id = format!("{schema}|{key}");
     if let Some(orig) = saved.remove(&id) {
         let _ = crate::util::gsettings_set(schema, key, &orig);
-        save_gnome_map(saved);
+        *dirty = true;
     }
 }
 
-fn claim_strip_many(saved: &mut HashMap<String, String>, schema: &str, key: &str, needles: &[&str]) {
+fn claim_strip_many(saved: &mut HashMap<String, String>, dirty: &mut bool, schema: &str, key: &str, needles: &[&str]) {
     let id = format!("{schema}|{key}");
     let orig = saved
         .get(&id)
@@ -209,33 +215,31 @@ fn claim_strip_many(saved: &mut HashMap<String, String>, schema: &str, key: &str
     if changed {
         if !saved.contains_key(&id) {
             saved.insert(id, orig);
-            save_gnome_map(saved);
+            *dirty = true;
         }
         let _ = crate::util::gsettings_set(schema, key, &cur);
     } else if saved.contains_key(&id) {
-        release_key(saved, schema, key);
+        release_key(saved, dirty, schema, key);
     }
 }
 
-fn apply_gnome_keys(win: bool, win_only: bool, clips: bool, notes: bool, alt_tab: bool) {
+fn apply_gnome_keys(win: bool, clips: bool, notes: bool, alt_tab: bool) {
     let _lock = GNOME_LOCK.get_or_init(|| Mutex::new(())).lock();
     let mut saved = load_saved_gnome();
-    if win || win_only {
-        claim_key(&mut saved, "org.gnome.mutter", "overlay-key", "''");
-    } else {
-        release_key(&mut saved, "org.gnome.mutter", "overlay-key");
-    }
+    let mut dirty = false;
     if win {
-        claim_key(&mut saved, "org.gnome.shell.keybindings", "toggle-application-view", "@as []");
-        claim_strip(&mut saved, "org.gnome.shell.keybindings", "toggle-overview", "<Super>s");
+        claim_key(&mut saved, &mut dirty, "org.gnome.mutter", "overlay-key", "''");
+        claim_key(&mut saved, &mut dirty, "org.gnome.shell.keybindings", "toggle-application-view", "@as []");
+        claim_strip(&mut saved, &mut dirty, "org.gnome.shell.keybindings", "toggle-overview", "<Super>s");
         for i in 1..=9 {
-            claim_key(&mut saved, "org.gnome.shell.keybindings", &format!("switch-to-application-{i}"), "@as []");
+            claim_key(&mut saved, &mut dirty, "org.gnome.shell.keybindings", &format!("switch-to-application-{i}"), "@as []");
         }
     } else {
-        release_key(&mut saved, "org.gnome.shell.keybindings", "toggle-application-view");
-        release_key(&mut saved, "org.gnome.shell.keybindings", "toggle-overview");
+        release_key(&mut saved, &mut dirty, "org.gnome.mutter", "overlay-key");
+        release_key(&mut saved, &mut dirty, "org.gnome.shell.keybindings", "toggle-application-view");
+        release_key(&mut saved, &mut dirty, "org.gnome.shell.keybindings", "toggle-overview");
         for i in 1..=9 {
-            release_key(&mut saved, "org.gnome.shell.keybindings", &format!("switch-to-application-{i}"));
+            release_key(&mut saved, &mut dirty, "org.gnome.shell.keybindings", &format!("switch-to-application-{i}"));
         }
     }
     let mut tray_strip = vec![];
@@ -246,20 +250,23 @@ fn apply_gnome_keys(win: bool, win_only: bool, clips: bool, notes: bool, alt_tab
         tray_strip.push("<Super>n");
     }
     if tray_strip.is_empty() {
-        release_key(&mut saved, "org.gnome.shell.keybindings", "toggle-message-tray");
+        release_key(&mut saved, &mut dirty, "org.gnome.shell.keybindings", "toggle-message-tray");
     } else {
-        claim_strip_many(&mut saved, "org.gnome.shell.keybindings", "toggle-message-tray", &tray_strip);
+        claim_strip_many(&mut saved, &mut dirty, "org.gnome.shell.keybindings", "toggle-message-tray", &tray_strip);
     }
     if alt_tab {
-        claim_strip(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-windows", "<Alt>Tab");
-        claim_strip(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-windows-backward", "<Shift><Alt>Tab");
-        claim_strip(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-applications", "<Alt>Tab");
-        claim_strip(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-applications-backward", "<Shift><Alt>Tab");
+        claim_strip(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-windows", "<Alt>Tab");
+        claim_strip(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-windows-backward", "<Shift><Alt>Tab");
+        claim_strip(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-applications", "<Alt>Tab");
+        claim_strip(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-applications-backward", "<Shift><Alt>Tab");
     } else {
-        release_key(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-windows");
-        release_key(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-windows-backward");
-        release_key(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-applications");
-        release_key(&mut saved, "org.gnome.desktop.wm.keybindings", "switch-applications-backward");
+        release_key(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-windows");
+        release_key(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-windows-backward");
+        release_key(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-applications");
+        release_key(&mut saved, &mut dirty, "org.gnome.desktop.wm.keybindings", "switch-applications-backward");
+    }
+    if dirty {
+        save_gnome_map(&saved);
     }
 }
 
@@ -432,7 +439,6 @@ pub fn start(post: Post<Key>) {
         };
 
         let apply_grabs = |win: bool, win_only: bool, clips: bool, notes: bool, alt_tab: bool, volume: bool| {
-            apply_gnome_keys(win, win_only, clips, notes, alt_tab);
             let _ = conn.ungrab_key(xproto::Grab::ANY, root, ModMask::ANY);
             if clips {
                 grab_combo(kc_v, ModMask::M4);
@@ -464,6 +470,14 @@ pub fn start(post: Post<Key>) {
             }
             let _ = conn.flush();
         };
+
+        let mut cur_gnome = (
+            USER_WIN.load(Relaxed),
+            USER_CLIPS.load(Relaxed),
+            USER_NOTES.load(Relaxed),
+            USER_ALT_TAB.load(Relaxed),
+        );
+        apply_gnome_keys(cur_gnome.0, cur_gnome.1, cur_gnome.2, cur_gnome.3);
 
         let mut cur_cfg = (
             WIN.load(Relaxed),
@@ -497,6 +511,16 @@ pub fn start(post: Post<Key>) {
                 let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
                 let _ = conn.flush();
                 kb_grabbed = false;
+            }
+            let want_gnome = (
+                USER_WIN.load(Relaxed),
+                USER_CLIPS.load(Relaxed),
+                USER_NOTES.load(Relaxed),
+                USER_ALT_TAB.load(Relaxed),
+            );
+            if want_gnome != cur_gnome {
+                cur_gnome = want_gnome;
+                apply_gnome_keys(cur_gnome.0, cur_gnome.1, cur_gnome.2, cur_gnome.3);
             }
             let want_cfg = (
                 WIN.load(Relaxed),

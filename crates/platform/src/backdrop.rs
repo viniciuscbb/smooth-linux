@@ -22,6 +22,7 @@ struct Atoms {
     wm_desktop: Atom,
     wm_state: Atom,
     state_hidden: Atom,
+    state_fullscreen: Atom,
     wm_type: Atom,
     type_dock: Atom,
     type_desktop: Atom,
@@ -37,6 +38,7 @@ impl Atoms {
             wm_desktop: a(b"_NET_WM_DESKTOP").unwrap_or(0),
             wm_state: a(b"_NET_WM_STATE").unwrap_or(0),
             state_hidden: a(b"_NET_WM_STATE_HIDDEN").unwrap_or(0),
+            state_fullscreen: a(b"_NET_WM_STATE_FULLSCREEN").unwrap_or(0),
             wm_type: a(b"_NET_WM_WINDOW_TYPE").unwrap_or(0),
             type_dock: a(b"_NET_WM_WINDOW_TYPE_DOCK").unwrap_or(0),
             type_desktop: a(b"_NET_WM_WINDOW_TYPE_DESKTOP").unwrap_or(0),
@@ -189,9 +191,16 @@ impl LiveCapturer {
             let xl = self.ensure()?;
             composite_windows_front_to_back(xl, m, &mut canvas, cw, ch)
         };
-        if !captured {
-            self.x = None;
-            return None;
+        match captured {
+            CaptureStatus::Failed => {
+                self.x = None;
+                return None;
+            }
+            CaptureStatus::FullscreenBlocked => {
+                // Never stall a fullscreen 3D game/video with XComposite readback during transition.
+                return None;
+            }
+            CaptureStatus::Ok => {}
         }
         fill_uncovered_with_base(&mut canvas, cw, ch, base_wall, dark);
 
@@ -329,15 +338,22 @@ fn blend_under_quarter(
     newly_opaque
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureStatus {
+    Ok,
+    FullscreenBlocked,
+    Failed,
+}
+
 fn composite_windows_front_to_back(
     xl: &mut XLive,
     m: &Monitor,
     canvas: &mut [u8],
     cw: usize,
     ch: usize,
-) -> bool {
+) -> CaptureStatus {
     let Some(wins) = prop_u32_vec(&xl.conn, xl.root, xl.atoms.client_list) else {
-        return false;
+        return CaptureStatus::Failed;
     };
     let cur_desk = prop_u32_vec(&xl.conn, xl.root, xl.atoms.current_desktop)
         .and_then(|v| v.first().copied());
@@ -366,12 +382,13 @@ fn composite_windows_front_to_back(
                 }
             }
         }
-        if xl.atoms.state_hidden != 0 {
-            if prop_u32_vec(&xl.conn, wid, xl.atoms.wm_state)
-                .is_some_and(|st| st.contains(&xl.atoms.state_hidden))
-            {
-                continue;
-            }
+        let wstates = if xl.atoms.wm_state != 0 {
+            prop_u32_vec(&xl.conn, wid, xl.atoms.wm_state).unwrap_or_default()
+        } else {
+            vec![]
+        };
+        if xl.atoms.state_hidden != 0 && wstates.contains(&xl.atoms.state_hidden) {
+            continue;
         }
         let wtypes = prop_u32_vec(&xl.conn, wid, xl.atoms.wm_type).unwrap_or_default();
         if xl.atoms.type_dock != 0 && wtypes.contains(&xl.atoms.type_dock) {
@@ -392,6 +409,14 @@ fn composite_windows_front_to_back(
         let ix1 = (wx + ww).min(grx1);
         let iy1 = (wy + wh).min(gry1);
         if ix1 <= ix0 || iy1 <= iy0 {
+            continue;
+        }
+        // Never invoke XComposite `name_window_pixmap`/`get_image` on a fullscreen window (e.g.
+        // Vulkan/OpenGL games), as readback stalls the GPU/Xorg during unredirection transitions.
+        if xl.atoms.state_fullscreen != 0 && wstates.contains(&xl.atoms.state_fullscreen) {
+            if captured_wins == 0 {
+                return CaptureStatus::FullscreenBlocked;
+            }
             continue;
         }
 
@@ -509,7 +534,7 @@ fn composite_windows_front_to_back(
             let _ = xproto::free_pixmap(&xl.conn, pixmap);
         }
     }
-    true
+    CaptureStatus::Ok
 }
 
 /// Union bounding box `(x0, y0, x1, y1)` of all monitor-local rects, padded and clamped to `w × h`.

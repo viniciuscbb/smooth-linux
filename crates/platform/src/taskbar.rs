@@ -138,6 +138,7 @@ export default class SmoothHidePanelExtension extends Extension {
 "#;
 
 static TOP_BAR_NEEDS_RELOAD: AtomicBool = AtomicBool::new(false);
+static HIDDEN_IN_SESSION: AtomicBool = AtomicBool::new(false);
 
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
@@ -320,13 +321,17 @@ fn apply_saved_hide() {
 }
 
 pub fn hide() {
+    if HIDDEN_IN_SESSION.load(Relaxed) && hidden() {
+        return;
+    }
     let gnome = is_gnome_session();
     if gnome {
         install_hide_panel_extension();
     }
     if hidden() {
-        // Re-assert saved hide state (e.g. after a crash or once GNOME Shell has reloaded).
+        // Re-assert saved hide state once per session (e.g. after a crash or once GNOME Shell reloads).
         apply_saved_hide();
+        HIDDEN_IN_SESSION.store(true, Relaxed);
         return;
     }
     let enabled = enabled_extensions();
@@ -341,6 +346,7 @@ pub fn hide() {
         records.push(format!("{DISABLE_PREFIX}{HIDE_PANEL_UUID}"));
     }
     if records.is_empty() {
+        HIDDEN_IN_SESSION.store(true, Relaxed);
         return;
     }
     let _ = smooth_core::store::write_atomic(&note(), records.join("\n").as_bytes());
@@ -350,6 +356,7 @@ pub fn hide() {
     if hide_top {
         enable_hide_panel();
     }
+    HIDDEN_IN_SESSION.store(true, Relaxed);
 }
 
 pub fn cover() {
@@ -369,6 +376,7 @@ pub fn give_back(_time: Duration) {
 
 pub fn restore() {
     crate::keys::restore_gnome_keys();
+    HIDDEN_IN_SESSION.store(false, Relaxed);
     TOP_BAR_NEEDS_RELOAD.store(false, Relaxed);
     let Ok(text) = std::fs::read_to_string(note()) else { return };
     for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
