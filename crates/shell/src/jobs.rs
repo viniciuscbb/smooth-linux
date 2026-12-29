@@ -697,10 +697,13 @@ type Dated = (std::time::SystemTime, PathBuf);
 fn orca_file() -> Option<Dated> {
     let mut dirs = vec![];
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        dirs.push(PathBuf::from(xdg).join("orca"));
+        dirs.push(PathBuf::from(&xdg).join("orca"));
+        dirs.push(PathBuf::from(xdg).join("Orca"));
     }
     if let Some(home) = os::util::home_dir() {
+        dirs.push(home.join(".orca"));
         dirs.push(home.join(".config/orca"));
+        dirs.push(home.join(".config/Orca"));
         dirs.push(home.join(".local/share/orca"));
     }
     dirs.into_iter()

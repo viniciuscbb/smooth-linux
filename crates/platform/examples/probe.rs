@@ -39,4 +39,24 @@ fn main() {
         println!("battery: {:?}", smooth_platform::power::battery());
         println!("mode: {:?}", smooth_platform::power::mode());
     }
+    if what == "all" || what == "agents" {
+        let root = smooth_platform::agents::root();
+        println!("t3 root: {:?}", root);
+        let raw = smooth_platform::agents::limits(true);
+        println!("t3 limits files: {:?}", raw.as_ref().map(Vec::len));
+        if let Some(files) = raw {
+            let plans: Vec<_> = files.iter().filter_map(|t| smooth_core::usage::t3(t)).collect();
+            println!("t3 parsed plans: {}", plans.len());
+            for p in &plans {
+                println!("  - {} ({}, id={}, windows={})", p.name, p.maker, p.id, p.windows.len());
+            }
+        }
+        if let Some(ref r) = root {
+            println!("t3 stamp: {:?}", smooth_platform::agents::stamp(r));
+            println!("t3 link sample: {:?}", smooth_platform::agents::link(r, "test-thread"));
+            println!("t3 rows: {:?}", smooth_platform::agents::read(r).map(|v| v.len()));
+        }
+        println!("opencode db: {:?}", smooth_platform::opencode::database());
+        println!("copilot root: {:?}", smooth_platform::copilot::root());
+    }
 }
