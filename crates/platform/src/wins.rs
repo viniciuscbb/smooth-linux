@@ -248,7 +248,26 @@ pub fn front(h: isize) {
     if h == 0 {
         return;
     }
-    let _ = with_x11(|wx| Some(send_ewmh_cached(wx, h as u32, b"_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0])));
+    let _ = with_x11(|wx| {
+        let wid = h as u32;
+        // If the window lives on a different virtual desktop, switch to its desktop first so
+        // Mutter raises and focuses it reliably (e.g. Dota 2 match found on another workspace).
+        if let (Some(wm_desk), Some(cur_desk)) = (cached_atom(wx, b"_NET_WM_DESKTOP"), cached_atom(wx, b"_NET_CURRENT_DESKTOP")) {
+            let win_d = get_prop_u32_vec(&wx.conn, wid, wm_desk).first().copied();
+            let cur_d = get_prop_u32_vec(&wx.conn, wx.root, cur_desk).first().copied();
+            if let (Some(wd), Some(cd)) = (win_d, cur_d) {
+                if wd != 0xFFFF_FFFF && wd != cd {
+                    send_ewmh_cached(wx, wx.root, b"_NET_CURRENT_DESKTOP", [wd, 0, 0, 0, 0]);
+                }
+            }
+        }
+        // Clear `_NET_WM_STATE_DEMANDS_ATTENTION` when bringing the window forward.
+        if let Some(demands) = cached_atom(wx, b"_NET_WM_STATE_DEMANDS_ATTENTION") {
+            send_ewmh_cached(wx, wid, b"_NET_WM_STATE", [0, demands, 0, 2, 0]);
+        }
+        // Source indication `2` (pager/taskbar) bypasses Mutter's focus-stealing prevention.
+        Some(send_ewmh_cached(wx, wid, b"_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]))
+    });
 }
 
 pub fn let_forward() {}
@@ -446,6 +465,66 @@ pub enum Change {
     Moved,
     Taskbar,
     Bubble(isize),
+    /// A client window raised or cleared `_NET_WM_STATE_DEMANDS_ATTENTION` or ICCCM `WM_HINTS` UrgencyHint.
+    Attention(isize, bool),
+}
+
+/// ICCCM `WM_HINTS` `UrgencyHint` bit (`1 << 8`).
+pub(crate) fn wm_hints_urgent(vals: &[u32]) -> bool {
+    vals.first().is_some_and(|&flags| (flags & (1 << 8)) != 0)
+}
+
+pub(crate) fn states_demand_attention(states: &[u32], demands_atom: u32) -> bool {
+    demands_atom != 0 && states.contains(&demands_atom)
+}
+
+fn win_urgent(conn: &RustConnection, wid: u32, wm_state: u32, demands_att: u32) -> bool {
+    if wm_state != 0 && demands_att != 0 {
+        let states = get_prop_u32_vec(conn, wid, wm_state);
+        if states_demand_attention(&states, demands_att) {
+            return true;
+        }
+    }
+    let hints = get_prop_u32_vec(conn, wid, AtomEnum::WM_HINTS.into());
+    wm_hints_urgent(&hints)
+}
+
+fn sync_watched_clients(
+    conn: &RustConnection,
+    root: u32,
+    client_list: u32,
+    wm_state: u32,
+    demands_att: u32,
+    my_pid: u32,
+    pid_atom: u32,
+    watched: &mut HashSet<u32>,
+    urgent: &mut HashSet<u32>,
+    post: &Post<Change>,
+) {
+    let clients: HashSet<u32> = get_prop_u32_vec(conn, root, client_list).into_iter().collect();
+    // Clear urgency state for windows that closed.
+    let closed: Vec<u32> = urgent.iter().copied().filter(|w| !clients.contains(w)).collect();
+    for wid in closed {
+        urgent.remove(&wid);
+        post(Change::Attention(wid as isize, false));
+    }
+    watched.retain(|w| clients.contains(w));
+    for &wid in &clients {
+        if !watched.insert(wid) {
+            continue;
+        }
+        if pid_atom != 0 && get_prop_u32_vec(conn, wid, pid_atom).first().copied() == Some(my_pid) {
+            continue;
+        }
+        let _ = conn.change_window_attributes(
+            wid,
+            &xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        );
+        if win_urgent(conn, wid, wm_state, demands_att) && urgent.insert(wid) {
+            post(Change::Attention(wid as isize, true));
+        }
+    }
+    let _ = conn.flush();
 }
 
 pub fn watch(post: Post<Change>) {
@@ -455,20 +534,51 @@ pub fn watch(post: Post<Change>) {
         let client_stack = atom(&conn, b"_NET_CLIENT_LIST_STACKING").unwrap_or(0);
         let active_win = atom(&conn, b"_NET_ACTIVE_WINDOW").unwrap_or(0);
         let cur_desktop = atom(&conn, b"_NET_CURRENT_DESKTOP").unwrap_or(0);
+        let wm_state = atom(&conn, b"_NET_WM_STATE").unwrap_or(0);
+        let demands_att = atom(&conn, b"_NET_WM_STATE_DEMANDS_ATTENTION").unwrap_or(0);
+        let pid_atom = atom(&conn, b"_NET_WM_PID").unwrap_or(0);
+        let wm_hints: u32 = AtomEnum::WM_HINTS.into();
+        let my_pid = std::process::id();
         let _ = conn.change_window_attributes(
             root,
             &xproto::ChangeWindowAttributesAux::new()
                 .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
         );
         let _ = conn.flush();
+        let mut watched: HashSet<u32> = HashSet::new();
+        let mut urgent: HashSet<u32> = HashSet::new();
+        if client_list != 0 {
+            sync_watched_clients(&conn, root, client_list, wm_state, demands_att, my_pid, pid_atom, &mut watched, &mut urgent, &post);
+        }
         let mut last_moved = std::time::Instant::now() - std::time::Duration::from_secs(1);
         while let Ok(ev) = conn.wait_for_event() {
             match ev {
-                x11rb::protocol::Event::PropertyNotify(p) if p.state == Property::NEW_VALUE => {
+                x11rb::protocol::Event::PropertyNotify(p) if p.window == root && p.state == Property::NEW_VALUE => {
                     if p.atom == client_list || p.atom == client_stack {
+                        if client_list != 0 {
+                            sync_watched_clients(&conn, root, client_list, wm_state, demands_att, my_pid, pid_atom, &mut watched, &mut urgent, &post);
+                        }
                         post(Change::List);
                     } else if p.atom == active_win || p.atom == cur_desktop {
                         post(Change::Foreground);
+                    }
+                }
+                x11rb::protocol::Event::PropertyNotify(p)
+                    if p.window != root && (p.atom == wm_state || p.atom == wm_hints) =>
+                {
+                    let now_urgent = p.state == Property::NEW_VALUE && win_urgent(&conn, p.window, wm_state, demands_att);
+                    if now_urgent {
+                        if urgent.insert(p.window) {
+                            post(Change::Attention(p.window as isize, true));
+                        }
+                    } else if urgent.remove(&p.window) {
+                        post(Change::Attention(p.window as isize, false));
+                    }
+                }
+                x11rb::protocol::Event::DestroyNotify(dn) => {
+                    watched.remove(&dn.window);
+                    if urgent.remove(&dn.window) {
+                        post(Change::Attention(dn.window as isize, false));
                     }
                 }
                 // Ignore override-redirect windows (Smooth's own overlay `s.raise()`, tooltips, popups)
@@ -573,4 +683,21 @@ pub fn icon_for_app(app_id: &str, target_px: i32) -> Option<crate::image::Pixels
 
 pub fn describe(exe: &str) -> String {
     file_stem(exe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_icccm_urgency_and_ewmh_demands_attention() {
+        assert!(!wm_hints_urgent(&[]));
+        assert!(!wm_hints_urgent(&[0x03])); // InputHint | StateHint only
+        assert!(wm_hints_urgent(&[0x100])); // UrgencyHint
+        assert!(wm_hints_urgent(&[0x103, 1, 1]));
+
+        assert!(!states_demand_attention(&[10, 20], 30));
+        assert!(states_demand_attention(&[10, 30, 20], 30));
+        assert!(!states_demand_attention(&[0], 0));
+    }
 }

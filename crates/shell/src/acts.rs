@@ -124,6 +124,13 @@ impl App {
                 }
             }
             Act::Window(h) => {
+                if self.st.toast.as_ref().is_some_and(|t| t.to == To::Window(h)) {
+                    self.st.toast = None;
+                    self.dirty |= topic::NOTES;
+                }
+                if self.st.attention.remove(&h) {
+                    self.dirty |= topic::APPS;
+                }
                 self.close(false);
                 wins::activate(h);
             }

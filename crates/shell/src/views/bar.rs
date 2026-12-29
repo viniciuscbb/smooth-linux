@@ -117,6 +117,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                     format!("{}: {}. {}", t.note.app, t.note.title, t.note.body),
                     match &t.to {
                         To::Sender => Act::NoteOpen(t.note.id),
+                        To::Window(h) => Act::Window(*h),
                         To::Thread(id) => Act::Agent(id.clone()),
                         To::Update => Act::Open(What::Update),
                     },
@@ -504,6 +505,8 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             if !t.windows.is_empty() {
                 let w = if on {
                     16.0
+                } else if alert {
+                    11.0
                 } else if t.windows.len() > 1 {
                     9.0
                 } else {

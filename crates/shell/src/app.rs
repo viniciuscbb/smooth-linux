@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Backdrop, Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Backend, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, Attention, Backend, Config, DiskShows, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -963,6 +963,10 @@ impl App {
             self.screen_time();
             self.st.active = h;
             self.st.attention.remove(&h);
+            if self.st.toast.as_ref().is_some_and(|t| t.to == To::Window(h)) {
+                self.st.toast = None;
+                self.dirty |= topic::NOTES;
+            }
             self.dirty |= topic::APPS;
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
@@ -1095,6 +1099,7 @@ impl App {
                     self.after(Tick::Cover, 300);
                 }
             }
+            Msg::Windows(wins::Change::Attention(h, on)) => self.window_attention(h, on),
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
                 st.traffic.push_back((s.down as f32, s.up as f32));
@@ -2067,6 +2072,77 @@ impl App {
             self.dirty |= topic::NOTES;
         }
     }
+    /// Handle X11 `_NET_WM_STATE_DEMANDS_ATTENTION` / ICCCM `WM_HINTS` UrgencyHint (e.g. Dota 2 match found).
+    fn window_attention(&mut self, h: isize, on: bool) {
+        if !on {
+            if self.st.attention.remove(&h) {
+                self.dirty |= topic::APPS;
+            }
+            if self.st.toast.as_ref().is_some_and(|t| t.to == To::Window(h)) {
+                self.st.toast = None;
+                self.dirty |= topic::NOTES;
+            }
+            return;
+        }
+        if h == 0 || h == self.st.active {
+            return;
+        }
+        if self.pass_to(h) {
+            return;
+        }
+        if !self.st.owner.contains_key(&h) {
+            self.windows();
+        }
+        let id = self.st.owner.get(&h).cloned().unwrap_or_default();
+        let app_name = if id.is_empty() {
+            let t = wins::title(h);
+            if t.is_empty() { smooth_core::APP.into() } else { t }
+        } else {
+            self.st.app_name(&id)
+        };
+        let muted = !id.is_empty() && self.st.cfg.alerts.muted.iter().any(|m| m == &id);
+        let mode = self.st.cfg.alerts.attention;
+
+        if mode == Attention::Focus && !muted && !self.game {
+            self.st.attention.remove(&h);
+            self.dirty |= topic::APPS;
+            if !id.is_empty() {
+                self.poke(&id, Poke::Hop(LEAP));
+            }
+            self.close(false);
+            wins::activate(h);
+            return;
+        }
+
+        if self.st.attention.insert(h) {
+            self.dirty |= topic::APPS;
+            if !id.is_empty() {
+                self.poke(&id, Poke::Hop(LEAP));
+            }
+            if !muted && mode != Attention::Bar && !self.quiet() {
+                let win_title = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.title.clone()).unwrap_or_default();
+                let title = if !win_title.is_empty() && !win_title.eq_ignore_ascii_case(&app_name) && win_title.len() <= 40 {
+                    format!("{app_name} · {win_title}")
+                } else {
+                    app_name.clone()
+                };
+                let secs = self.st.cfg.alerts.seconds.max(12) as u64;
+                let note = notify::Note {
+                    id: 0,
+                    app: app_name,
+                    aumid: id,
+                    title,
+                    body: tr("Wants your attention").into(),
+                    at: util::now(),
+                    face: None,
+                    link: None,
+                };
+                self.st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(secs), to: To::Window(h) });
+                self.dirty |= topic::NOTES | topic::PILL;
+            }
+        }
+    }
+
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
         let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };

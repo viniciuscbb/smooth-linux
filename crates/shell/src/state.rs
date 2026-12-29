@@ -296,6 +296,8 @@ pub struct Toast {
 pub enum To {
     /// Whoever sent it.
     Sender,
+    /// A specific window demanding attention (e.g. Dota 2 match found).
+    Window(isize),
     /// A thread of T3 Code.
     Thread(String),
     Update,
