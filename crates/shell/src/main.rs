@@ -46,7 +46,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    smooth_core::i18n::set_language(util::system_look().language);
+    smooth_core::i18n::set_language(util::system_lang());
     match first {
         "" | "--try" => run(first == "--try"),
         "--render" => {
@@ -91,10 +91,15 @@ fn run(trial: bool) {
     let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
     let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
     if !trial {
-        // A copy that did not end properly may have left the taskbar hidden.
-        taskbar::give_back(PATIENCE);
+        // Only restore an abandoned hide state here if Smooth is not configured to replace the
+        // taskbar itself; otherwise skip the redundant restore -> hide flip-flop on boot.
+        let replacing = smooth_core::config::Config::load(&app::file("config.toml")).general.replace_taskbar;
+        if !replacing && taskbar::hidden() {
+            taskbar::give_back(PATIENCE);
+        }
         guard::start();
     }
+    win::install_signal_handlers();
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
         let text = format!("{} {}\n{p}\n{}\n", smooth_core::APP, env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());

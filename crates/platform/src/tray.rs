@@ -3,9 +3,12 @@ use crate::image::Pixels;
 use crate::Post;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use zbus::blocking::{Connection, Proxy};
+
+static TRAY_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Default)]
 pub struct Icon {
@@ -164,11 +167,17 @@ fn fetch_items(conn: &Connection, cache: &mut HashMap<String, (String, Option<Ar
 }
 
 pub fn start(post: Post<Event>) {
+    if TRAY_RUNNING.swap(true, Relaxed) {
+        return;
+    }
     crate::util::thread("tray", move || {
-        let Ok(conn) = Connection::session() else { return };
+        let Ok(conn) = Connection::session() else {
+            TRAY_RUNNING.store(false, Relaxed);
+            return;
+        };
         let mut last_sig: Vec<(String, String, bool)> = vec![];
         let mut cache: HashMap<String, (String, Option<Arc<Pixels>>)> = HashMap::new();
-        loop {
+        while TRAY_RUNNING.load(Relaxed) {
             let items = fetch_items(&conn, &mut cache);
             let sig: Vec<(String, String, bool)> = items
                 .iter()
@@ -183,7 +192,9 @@ pub fn start(post: Post<Event>) {
     });
 }
 
-pub fn stop() {}
+pub fn stop() {
+    TRAY_RUNNING.store(false, Relaxed);
+}
 
 pub fn click(i: &Icon, c: Click, x: i32, y: i32, _place: smooth_core::Rect) {
     let Ok(conn) = Connection::session() else { return };

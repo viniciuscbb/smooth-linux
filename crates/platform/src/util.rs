@@ -1,5 +1,6 @@
 //! Common Linux helpers: data directory, time, GNOME look, X11 RandR monitors, launching, SHA-256, session.
 use sha2::{Digest, Sha256};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -205,27 +206,58 @@ pub struct SystemLook {
     pub accent: Option<u32>,
 }
 
+pub(crate) fn parse_interface_look(text: &str) -> (String, String, bool, bool, Option<u32>) {
+    let mut scheme = String::new();
+    let mut gtk = String::new();
+    let mut animations = true;
+    let mut h24 = true;
+    let mut accent = None;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("org.gnome.desktop.interface ") else {
+            continue;
+        };
+        let Some((k, raw)) = rest.split_once(' ') else { continue };
+        let val = raw.trim().trim_matches('\'');
+        match k {
+            "color-scheme" => scheme = val.to_string(),
+            "gtk-theme" => gtk = val.to_lowercase(),
+            "enable-animations" => animations = val != "false",
+            "clock-format" => h24 = !val.contains("12h"),
+            "accent-color" => {
+                accent = match val {
+                    "blue" => Some(0x3584e4),
+                    "teal" => Some(0x2190a4),
+                    "green" => Some(0x3a944a),
+                    "yellow" => Some(0xc88800),
+                    "orange" => Some(0xed5b00),
+                    "red" => Some(0xe62d42),
+                    "pink" => Some(0xd56199),
+                    "purple" => Some(0x9141ac),
+                    "slate" => Some(0x6f8396),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    (scheme, gtk, animations, h24, accent)
+}
+
 pub fn system_look() -> SystemLook {
-    let scheme = gsettings_get("org.gnome.desktop.interface", "color-scheme").unwrap_or_default();
-    let gtk = gsettings_get("org.gnome.desktop.interface", "gtk-theme").unwrap_or_default().to_lowercase();
-    let dark = scheme.contains("dark") || (!scheme.contains("light") && gtk.contains("dark"));
-    let animations = gsettings_get("org.gnome.desktop.interface", "enable-animations").is_none_or(|v| v != "false");
-    let clock = gsettings_get("org.gnome.desktop.interface", "clock-format").unwrap_or_default();
-    let h24 = !clock.contains("12h");
     let language = system_lang();
-    let accent = gsettings_get("org.gnome.desktop.interface", "accent-color").and_then(|s| match s.as_str() {
-        "blue" => Some(0x3584e4),
-        "teal" => Some(0x2190a4),
-        "green" => Some(0x3a944a),
-        "yellow" => Some(0xc88800),
-        "orange" => Some(0xed5b00),
-        "red" => Some(0xe62d42),
-        "pink" => Some(0xd56199),
-        "purple" => Some(0x9141ac),
-        "slate" => Some(0x6f8396),
-        _ => None,
-    });
-    SystemLook { dark, transparency: true, animations, h24, language, accent }
+    if let Ok(out) = Command::new("gsettings")
+        .args(["list-recursively", "org.gnome.desktop.interface"])
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let (scheme, gtk, animations, h24, accent) = parse_interface_look(&text);
+            let dark = scheme.contains("dark") || (!scheme.contains("light") && gtk.contains("dark"));
+            return SystemLook { dark, transparency: true, animations, h24, language, accent };
+        }
+    }
+    SystemLook { dark: true, transparency: true, animations: true, h24: true, language, accent: None }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -413,14 +445,36 @@ pub fn pressed(k: u16) -> bool {
     .unwrap_or(false)
 }
 
-fn spawn_detached(bin: &str, args: &[&str]) -> bool {
-    Command::new(bin)
-        .args(args)
+/// Sanitize autostart/launcher env vars so child apps (especially Flatpak/Qt apps like Telegram)
+/// do not inherit Smooth's `DESKTOP_AUTOSTART_ID` or `GIO_LAUNCHED_DESKTOP_FILE` and stall on
+/// `gnome-session` / portal registration, and detach into their own session via `setsid`.
+pub(crate) fn configure_child(cmd: &mut Command, cwd: Option<&Path>) {
+    cmd.env_remove("DESKTOP_AUTOSTART_ID")
+        .env_remove("DESKTOP_STARTUP_ID")
+        .env_remove("GIO_LAUNCHED_DESKTOP_FILE")
+        .env_remove("GIO_LAUNCHED_DESKTOP_FILE_PID")
+        .env_remove("NOTIFY_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+        .stderr(Stdio::null());
+    if let Some(dir) = cwd.filter(|p| p.is_dir()) {
+        cmd.current_dir(dir);
+    } else if let Some(home) = home_dir().filter(|p| p.is_dir()) {
+        cmd.current_dir(home);
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+fn spawn_detached(bin: &str, args: &[&str]) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    configure_child(&mut cmd, None);
+    cmd.spawn().is_ok()
 }
 
 /// Map legacy `ms-settings:*` / `windowsdefender:` / `taskmgr.exe` targets to native Linux desktop apps.
@@ -502,12 +556,9 @@ pub fn open(target: &str) -> bool {
     spawn_detached("xdg-open", &[target])
 }
 
-pub fn run(target: &str, args: &str, admin: bool) -> bool {
+pub fn run_argv(target: &str, args: &[String], envs: &[(String, String)], cwd: Option<&Path>, admin: bool) -> bool {
     if target.is_empty() {
         return false;
-    }
-    if target.contains("://") && args.is_empty() && !admin {
-        return open(target);
     }
     let mut cmd = if admin {
         let mut c = Command::new("pkexec");
@@ -516,13 +567,23 @@ pub fn run(target: &str, args: &str, admin: bool) -> bool {
     } else {
         Command::new(target)
     };
-    if !args.is_empty() {
-        cmd.args(split_args(args));
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
-    if let Some(dir) = Path::new(target).parent().filter(|p| p.is_dir()) {
-        cmd.current_dir(dir);
+    configure_child(&mut cmd, cwd);
+    cmd.spawn().is_ok()
+}
+
+pub fn run(target: &str, args: &str, admin: bool) -> bool {
+    if target.is_empty() {
+        return false;
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+    if target.contains("://") && args.is_empty() && !admin {
+        return open(target);
+    }
+    let argv = if args.is_empty() { vec![] } else { split_args(args) };
+    run_argv(target, &argv, &[], None, admin)
 }
 
 pub(crate) fn split_args(s: &str) -> Vec<String> {
@@ -698,5 +759,21 @@ mod tests {
             vec!["pt", "en", "ja"]
         );
         assert!(parse_input_sources("@a(ss) []").is_empty());
+    }
+    #[test]
+    fn parses_interface_look_in_one_shot() {
+        let dump = "\
+org.gnome.desktop.interface color-scheme 'prefer-dark'
+org.gnome.desktop.interface gtk-theme 'ZorinBlue-Dark'
+org.gnome.desktop.interface enable-animations true
+org.gnome.desktop.interface clock-format '24h'
+org.gnome.desktop.interface accent-color 'blue'
+";
+        let (scheme, gtk, anim, h24, accent) = parse_interface_look(dump);
+        assert_eq!(scheme, "prefer-dark");
+        assert_eq!(gtk, "zorinblue-dark");
+        assert!(anim);
+        assert!(h24);
+        assert_eq!(accent, Some(0x3584e4));
     }
 }

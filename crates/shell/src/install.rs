@@ -57,6 +57,9 @@ pub fn install() -> Done {
         }
         smooth_platform::apps::write_link(&app, &dst.to_string_lossy(), "", "Smooth floating bar and shell")?;
     }
+    if autostart() {
+        let _ = set_autostart(true);
+    }
     let updated = smooth_platform::taskbar::install_hide_panel_extension();
     println!("Installed Smooth to {}", dst.display());
     if updated || !smooth_platform::taskbar::hide_panel_loaded() {

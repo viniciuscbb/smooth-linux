@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -128,7 +129,40 @@ fn queue() -> &'static Mutex<VecDeque<Ev>> {
 }
 
 static WAKE_PIPE: OnceLock<(i32, i32)> = OnceLock::new();
+static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+static QUIT_SIGNAL: AtomicBool = AtomicBool::new(false);
 static XCONN: OnceLock<Mutex<Option<XState>>> = OnceLock::new();
+
+extern "C" fn on_term_signal(_sig: libc::c_int) {
+    QUIT_SIGNAL.store(true, Ordering::Relaxed);
+    let fd = WAKE_WRITE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = 1u8;
+        unsafe {
+            let _ = libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+/// Catch `SIGTERM`, `SIGINT`, and `SIGHUP` so logout/reboot/shutdown always runs `App::leave()`
+/// and restores the native Zorin/GNOME taskbar & top bar before the session closes.
+pub fn install_signal_handlers() {
+    let (_, w) = wake_pipe();
+    WAKE_WRITE_FD.store(w, Ordering::Relaxed);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_term_signal as *const () as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+pub fn quit_requested() -> bool {
+    QUIT_SIGNAL.load(Ordering::Relaxed)
+}
 
 struct ShmSlot {
     seg: u32,

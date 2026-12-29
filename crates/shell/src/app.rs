@@ -346,8 +346,8 @@ impl App {
         a.look();
         a.windows();
         a.build()?;
-        a.take_over();
-        // Everything else arrives while the bar is already there.
+        // Everything else arrives while the bar is already there; `take_over()` runs right after
+        // the first frame is presented so the dock appears immediately on boot.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
@@ -394,6 +394,10 @@ impl App {
         let mut first = true;
         let mut next_frame = Instant::now();
         while !self.quit {
+            if win::quit_requested() {
+                self.quit = true;
+                break;
+            }
             let had_dirty = self.dirty != 0;
             let mut next = self.settle();
             let now = Instant::now();
@@ -409,7 +413,12 @@ impl App {
                     for o in &mut self.screens {
                         o.present(now, first);
                     }
-                    first = false;
+                    if first {
+                        first = false;
+                        // Dock is now visible on screen: take over keys and hide the native
+                        // taskbar asynchronously so boot never leaves a blank desktop.
+                        self.take_over();
+                    }
                     // After idle or a missed frame, count from the start of this frame so painting uses part of the budget.
                     if now >= next_frame + frame_budget {
                         next_frame = now;
@@ -427,11 +436,15 @@ impl App {
             }
             let now_wait = Instant::now();
             let due = next.is_some_and(|t| t <= now_wait);
-            if !due {
+            if !due && !win::quit_requested() {
                 let dur = next.map_or(Duration::from_secs(60), |t| t.saturating_duration_since(now_wait).min(Duration::from_secs(60)));
                 win::wait_events_dur(dur);
             } else {
                 win::pump_x11();
+            }
+            if win::quit_requested() {
+                self.quit = true;
+                break;
             }
             while let Some(e) = win::next() {
                 self.event(e);
@@ -1474,11 +1487,11 @@ impl App {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
-            taskbar::hide();
-            self.after(Tick::Cover, 500);
-            // Better before there is a tray host of ours in between, but not at any price.
-            taskbar::finish(Duration::from_millis(300));
-            tray::start(self.link.post(Msg::Tray));
+            let post_tray = self.link.post(Msg::Tray);
+            taskbar::hide_async(move || {
+                tray::start(post_tray);
+            });
+            self.after(Tick::Cover, 800);
         } else if on {
             tray::stop();
             taskbar::give_back(Duration::ZERO);
@@ -1541,10 +1554,16 @@ impl App {
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mut owner = HashMap::new();
+        let has_apps = !st.apps.is_empty();
         for w in &list {
             let own = smooth_core::tasks::own_shortcut(&w.aumid, &st.shortcuts, &apps).map(str::to_string);
             let matched = || {
-                os::apps::match_window(&w.aumid, &w.exe, &w.title)
+                let by_desktop = if has_apps {
+                    os::apps::match_window(&w.aumid, &w.exe, &w.title)
+                } else {
+                    os::apps::match_window_cached(&w.aumid, &w.exe, &w.title)
+                };
+                by_desktop
                     .or_else(|| smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone()))
             };
             let id = own.or_else(matched).unwrap_or_else(|| {

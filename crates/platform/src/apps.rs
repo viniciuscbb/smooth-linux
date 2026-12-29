@@ -25,8 +25,10 @@ pub struct App {
 struct DesktopMeta {
     exec: String,
     try_exec: String,
+    path: String,
     icon: String,
     terminal: bool,
+    dbus_activatable: bool,
     startup_wm: String,
     flatpak_id: String,
     name: String,
@@ -95,6 +97,7 @@ fn parse_desktop(path: &Path, is_ghost: bool) -> Option<(String, DesktopMeta)> {
     let mut name = String::new();
     let mut exec = String::new();
     let mut try_exec = String::new();
+    let mut workdir = String::new();
     let mut icon = String::new();
     let mut startup_wm = String::new();
     let mut flatpak_id = String::new();
@@ -102,6 +105,7 @@ fn parse_desktop(path: &Path, is_ghost: bool) -> Option<(String, DesktopMeta)> {
     let mut no_display = false;
     let mut hidden = false;
     let mut terminal = false;
+    let mut dbus_activatable = false;
     let mut kind = String::new();
     for line in text.lines() {
         let s = line.trim();
@@ -127,9 +131,11 @@ fn parse_desktop(path: &Path, is_ghost: bool) -> Option<(String, DesktopMeta)> {
             "Name" if name.is_empty() => name = val.to_string(),
             "Exec" => exec = val.to_string(),
             "TryExec" => try_exec = val.to_string(),
+            "Path" => workdir = val.to_string(),
             "Icon" => icon = val.to_string(),
             "StartupWMClass" => startup_wm = val.to_string(),
             "X-Flatpak" => flatpak_id = val.to_string(),
+            "DBusActivatable" => dbus_activatable = val.eq_ignore_ascii_case("true"),
             "X-IconMatcher-Source" => {
                 if let Some(fname) = Path::new(val).file_name() {
                     source_id = Some(fname.to_string_lossy().into_owned());
@@ -148,33 +154,93 @@ fn parse_desktop(path: &Path, is_ghost: bool) -> Option<(String, DesktopMeta)> {
     let visible = !no_display && !hidden;
     Some((
         id,
-        DesktopMeta { exec, try_exec, icon, terminal, startup_wm, flatpak_id, name, visible, source_id, is_ghost },
+        DesktopMeta {
+            exec,
+            try_exec,
+            path: workdir,
+            icon,
+            terminal,
+            dbus_activatable,
+            startup_wm,
+            flatpak_id,
+            name,
+            visible,
+            source_id,
+            is_ghost,
+        },
     ))
 }
 
-fn clean_exec(exec: &str) -> (String, Vec<String>) {
+fn clean_exec_env(exec: &str) -> (String, Vec<String>, Vec<(String, String)>) {
     let tokens = crate::util::split_args(exec);
-    let mut args: Vec<String> = vec![];
+    let mut raw: Vec<String> = Vec::with_capacity(tokens.len());
     for t in tokens {
         if t.starts_with('%') && t.len() == 2 {
             continue;
         }
-        args.push(t);
+        raw.push(t);
     }
-    // Skip leading `env` wrapper and `KEY=VALUE` assignments (common in AppImage desktop files).
+    // Extract leading `env` wrapper and `KEY=VALUE` assignments (common in AppImage desktop files).
+    let mut envs: Vec<(String, String)> = vec![];
     let mut start = 0usize;
-    if args.get(start).is_some_and(|t| t == "env" || t == "/usr/bin/env") {
+    if raw.get(start).is_some_and(|t| t == "env" || t == "/usr/bin/env") {
         start += 1;
-        while args.get(start).is_some_and(|t| t.contains('=') && !t.starts_with('-')) {
-            start += 1;
+        while let Some(t) = raw.get(start) {
+            if !t.starts_with('-') {
+                if let Some((k, v)) = t.split_once('=') {
+                    if !k.is_empty() {
+                        envs.push((k.to_string(), v.to_string()));
+                        start += 1;
+                        continue;
+                    }
+                }
+            }
+            break;
         }
     }
-    if start >= args.len() {
-        return (String::new(), vec![]);
+    if start >= raw.len() {
+        return (String::new(), vec![], envs);
     }
-    let mut tail = args.split_off(start);
+    let mut tail = raw.split_off(start);
     let prog = tail.remove(0);
-    (prog, tail)
+
+    // Strip empty Flatpak file-forwarding markers (`@@u @@` / `@@ @@`) left behind after removing
+    // `%U`/`%F`/`%u`/`%f`, and drop `--file-forwarding` + trailing bare `--` when no files are
+    // forwarded so Flatpak apps (like Telegram) do not block on `xdg-document-portal`.
+    let is_flatpak = Path::new(&prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|b| b.eq_ignore_ascii_case("flatpak"));
+    if is_flatpak {
+        let mut cleaned: Vec<String> = Vec::with_capacity(tail.len());
+        let mut i = 0;
+        let mut has_forwarded = false;
+        while i < tail.len() {
+            if (tail[i] == "@@u" || tail[i] == "@@") && i + 1 < tail.len() && tail[i + 1] == "@@" {
+                i += 2;
+                continue;
+            }
+            if tail[i] == "@@u" || tail[i] == "@@" {
+                has_forwarded = true;
+            }
+            cleaned.push(tail[i].clone());
+            i += 1;
+        }
+        if !has_forwarded {
+            cleaned.retain(|a| a != "--file-forwarding");
+            while cleaned.last().is_some_and(|a| a == "--") {
+                cleaned.pop();
+            }
+        }
+        tail = cleaned;
+    }
+
+    (prog, tail, envs)
+}
+
+fn clean_exec(exec: &str) -> (String, Vec<String>) {
+    let (prog, args, _) = clean_exec_env(exec);
+    (prog, args)
 }
 
 fn exec_hints(m: &DesktopMeta) -> Vec<String> {
@@ -335,6 +401,15 @@ fn is_generic_launcher(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "env" | "sh" | "bash" | "zsh" | "python" | "python3" | "node" | "electron" | "java" | "flatpak" | "xdg-open"
     )
+}
+
+/// Non-blocking variant of `match_window` for the very first boot frame before background
+/// `.desktop` scanning finishes: returns `None` immediately if the cache is not yet populated.
+pub fn match_window_cached(wm_class: &str, exe: &str, title: &str) -> Option<String> {
+    if meta_map().lock().is_ok_and(|g| g.is_empty()) {
+        return None;
+    }
+    match_window(wm_class, exe, title)
 }
 
 /// Match an X11 window (`WM_CLASS`, executable path, window title) to a `.desktop` ID using
@@ -661,27 +736,82 @@ pub fn sender_icon(id: &str) -> Option<Pixels> {
     icon(id, 64)
 }
 
+/// If a `DBusActivatable=true` app (e.g. Telegram minimized to the system tray) already owns its
+/// session bus name, activate it directly via `org.freedesktop.Application.Activate` in < 5ms
+/// without spawning a second Flatpak sandbox. Never triggers cold D-Bus activation (which can stall).
+fn activate_running_dbus_app(desktop_id: &str) -> bool {
+    let bus_name = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
+    if !bus_name.contains('.') {
+        return false;
+    }
+    let Ok(conn) = zbus::blocking::Connection::session() else { return false };
+    let has_owner = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .ok()
+    .and_then(|p| p.call::<_, _, bool>("NameHasOwner", &(bus_name,)).ok())
+    .unwrap_or(false);
+    if !has_owner {
+        return false;
+    }
+    let obj_path = format!("/{}", bus_name.replace('.', "/").replace('-', "_"));
+    let Ok(app) = zbus::blocking::Proxy::new(&conn, bus_name, obj_path.as_str(), "org.freedesktop.Application") else {
+        return false;
+    };
+    let platform_data: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    app.call_noreply("Activate", &(platform_data,)).is_ok()
+}
+
+fn find_meta(id: &str) -> Option<(String, DesktopMeta)> {
+    ensure_meta();
+    let m = meta_map().lock().ok()?;
+    if let Some(d) = m.get(id) {
+        return Some((id.to_string(), d.clone()));
+    }
+    let with_desk = if id.ends_with(".desktop") { id.to_string() } else { format!("{id}.desktop") };
+    m.iter()
+        .find(|(k, d)| {
+            k.eq_ignore_ascii_case(id)
+                || k.eq_ignore_ascii_case(&with_desk)
+                || (!d.flatpak_id.is_empty() && d.flatpak_id.eq_ignore_ascii_case(id))
+                || (!d.startup_wm.is_empty() && d.startup_wm.eq_ignore_ascii_case(id))
+        })
+        .map(|(k, d)| (k.clone(), d.clone()))
+}
+
 pub fn launch(id: &str, admin: bool) -> bool {
     if id.starts_with(STEAM) {
         return crate::util::open(&format!("steam://rungameid/{}", &id[STEAM.len()..]));
     }
-    let meta = meta_map().lock().ok().and_then(|m| m.get(id).cloned());
-    if let Some(m) = meta {
-        let (prog, args) = clean_exec(&m.exec);
+    if let Some((desk_id, m)) = find_meta(id) {
+        if !admin && m.dbus_activatable && activate_running_dbus_app(&desk_id) {
+            return true;
+        }
+        let (prog, args, envs) = clean_exec_env(&m.exec);
+        let cwd = (!m.path.is_empty()).then(|| PathBuf::from(&m.path));
         if m.terminal {
             let mut cmd = Command::new("x-terminal-emulator");
             cmd.arg("-e").arg(&prog).args(&args);
-            return cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok();
+            for (k, v) in &envs {
+                cmd.env(k, v);
+            }
+            crate::util::configure_child(&mut cmd, cwd.as_deref());
+            return cmd.spawn().is_ok();
         }
-        let arg_str = args.join(" ");
-        return crate::util::run(&prog, &arg_str, admin);
+        return crate::util::run_argv(&prog, &args, &envs, cwd.as_deref(), admin);
     }
     // Fallback: gio launch on desktop file or raw executable path
     if id.ends_with(".desktop") {
         for dir in desktop_dirs() {
             let p = dir.join(id);
             if p.is_file() {
-                return Command::new("gio").args(["launch", &p.to_string_lossy()]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok();
+                let mut cmd = Command::new("gio");
+                cmd.args(["launch", &p.to_string_lossy()]);
+                crate::util::configure_child(&mut cmd, None);
+                return cmd.spawn().is_ok();
             }
         }
     }
@@ -723,8 +853,19 @@ pub fn recent(max: usize) -> Vec<(String, String)> {
 }
 
 pub fn write_link(at: &Path, exe: &str, args: &str, about: &str) -> Result<()> {
+    let exec_line = if args.trim().is_empty() {
+        format!("\"{exe}\"")
+    } else {
+        format!("\"{exe}\" {args}")
+    };
+    let is_autostart = at.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "autostart");
+    let extra = if is_autostart {
+        "X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Phase=Panel\nX-GNOME-Autostart-Delay=0\n"
+    } else {
+        ""
+    };
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=Smooth\nComment={about}\nExec=\"{exe}\" {args}\nTerminal=false\nCategories=System;\n"
+        "[Desktop Entry]\nType=Application\nName=Smooth\nComment={about}\nExec={exec_line}\nTerminal=false\nStartupNotify=false\nCategories=System;\n{extra}"
     );
     std::fs::write(at, content).map_err(|e| e.to_string())
 }
@@ -756,10 +897,30 @@ mod tests {
     use super::*;
     #[test]
     fn clean_exec_and_parse_desktop_work() {
-        let (prog, args) = clean_exec("env DESKTOPINTEGRATION=1 /opt/app/my.appimage --flag %U");
+        let (prog, args, envs) = clean_exec_env("env DESKTOPINTEGRATION=1 /opt/app/my.appimage --flag %U");
         assert_eq!(prog, "/opt/app/my.appimage");
         assert_eq!(args, vec!["--flag"]);
+        assert_eq!(envs, vec![("DESKTOPINTEGRATION".into(), "1".into())]);
         assert_eq!(normalize_id("T3 Code (Beta)"), "t3codebeta");
+
+        // Flatpak Telegram desktop Exec: must strip empty `@@u %U @@`, `--file-forwarding`, and trailing `--`.
+        let (fp_prog, fp_args, _) = clean_exec_env(
+            "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=Telegram --file-forwarding org.telegram.desktop -- @@u %U @@",
+        );
+        assert_eq!(fp_prog, "/usr/bin/flatpak");
+        assert_eq!(
+            fp_args,
+            vec!["run", "--branch=stable", "--arch=x86_64", "--command=Telegram", "org.telegram.desktop"]
+        );
+
+        let (fp2_prog, fp2_args, _) = clean_exec_env(
+            "/usr/bin/flatpak run --branch=stable --command=marktext --file-forwarding com.github.marktext.marktext --new-window @@ %F @@",
+        );
+        assert_eq!(fp2_prog, "/usr/bin/flatpak");
+        assert_eq!(
+            fp2_args,
+            vec!["run", "--branch=stable", "--command=marktext", "com.github.marktext.marktext", "--new-window"]
+        );
 
         let tmp = std::env::temp_dir().join(format!("smooth_test_{}.desktop", std::process::id()));
         let content = "\
@@ -768,9 +929,11 @@ mod tests {
 Type=Application
 Name=Example App
 Exec=env FOO=1 /opt/example/example.appimage %U
+Path=/tmp
 Icon=example-icon
 StartupWMClass=ExampleClass
 X-Flatpak=org.example.App
+DBusActivatable=true
 NoDisplay=true
 X-IconMatcher-Source=/home/user/.local/share/applications/example.desktop
 ";
@@ -780,6 +943,8 @@ X-IconMatcher-Source=/home/user/.local/share/applications/example.desktop
         assert!(id.ends_with(".desktop"));
         assert_eq!(meta.startup_wm, "ExampleClass");
         assert_eq!(meta.flatpak_id, "org.example.App");
+        assert_eq!(meta.path, "/tmp");
+        assert!(meta.dbus_activatable);
         assert_eq!(meta.source_id.as_deref(), Some("example.desktop"));
         assert!(!meta.visible);
         assert!(meta.is_ghost);

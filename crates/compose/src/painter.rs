@@ -2,11 +2,13 @@
 //! All coordinates are device-independent pixels, rasterised with `tiny-skia` + `cosmic-text`.
 use crate::gfx::Gfx;
 use crate::icons;
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
+use cosmic_text::{fontdb, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tiny_skia::{
@@ -44,11 +46,120 @@ pub struct Shared {
     widths: RefCell<Widths>,
     /// Texts that did not fit; only kept once `cut()` has been asked for.
     cut: RefCell<Option<Vec<String>>>,
+    /// Whether the full system font database has been scanned (lazy fallback for custom fonts).
+    full_db: Cell<bool>,
+}
+
+fn load_font_file(db: &mut fontdb::Database, seen: &mut HashSet<PathBuf>, p: &Path) {
+    if p.is_file() && seen.insert(p.to_path_buf()) {
+        let _ = db.load_font_file(p);
+    }
+}
+
+fn load_font_dir_shallow(db: &mut fontdb::Database, seen: &mut HashSet<PathBuf>, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                if matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc") {
+                    load_font_file(db, seen, &p);
+                }
+            }
+        }
+    }
+}
+
+fn fc_match_files(pattern: &str, max: usize) -> Vec<PathBuf> {
+    let out = Command::new("fc-match")
+        .args(["-s", "-f", "%{file}\n", pattern])
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else { return vec![] };
+    if !out.status.success() {
+        return vec![];
+    }
+    let mut files = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let p = PathBuf::from(line.trim());
+        if p.is_file() && !files.contains(&p) {
+            files.push(p);
+            if files.len() >= max {
+                break;
+            }
+        }
+    }
+    files
+}
+
+/// Build a fast startup `FontSystem` loading only essential UI, fallback, CJK, and emoji font
+/// files directly from disk (zero subprocesses, ~15 files) instead of scanning thousands of system
+/// font files on cold boot.
+fn fast_font_system() -> (FontSystem, bool) {
+    let mut db = fontdb::Database::new();
+    let mut seen = HashSet::new();
+
+    // Load Inter (regular/medium/semibold/bold/italic) directly with zero subprocesses.
+    for dir in [
+        "/usr/share/fonts/truetype/inter-zorin-os",
+        "/usr/share/fonts/truetype/inter",
+        "/usr/share/fonts/opentype/inter",
+    ] {
+        for file in [
+            "Inter-Regular.ttf",
+            "Inter-Medium.ttf",
+            "Inter-SemiBold.ttf",
+            "Inter-Bold.ttf",
+            "Inter-Italic.ttf",
+            "Inter-SemiBoldItalic.ttf",
+            "Inter-BoldItalic.ttf",
+            "Inter-Regular.otf",
+            "Inter-Medium.otf",
+            "Inter-SemiBold.otf",
+            "Inter-Bold.otf",
+        ] {
+            load_font_file(&mut db, &mut seen, &Path::new(dir).join(file));
+        }
+    }
+    // Load crisp sans, mono, emoji, and CJK fallbacks directly from standard Linux paths.
+    for path in [
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ] {
+        load_font_file(&mut db, &mut seen, Path::new(path));
+    }
+    // Non-Debian/Ubuntu fallback: single `fc-match` call only if standard paths were absent.
+    if db.is_empty() {
+        for p in fc_match_files("Inter,sans-serif", 8) {
+            load_font_file(&mut db, &mut seen, &p);
+        }
+    }
+    if db.is_empty() {
+        return (FontSystem::new(), true);
+    }
+    if db.faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case("Inter"))) {
+        db.set_sans_serif_family("Inter");
+    } else {
+        let first = db.faces().next().and_then(|f| f.families.first().map(|(n, _)| n.clone()));
+        if let Some(first) = first {
+            db.set_sans_serif_family(first);
+        }
+    }
+    let locale = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_else(|_| "en-US".into());
+    (FontSystem::new_with_locale_and_db(locale, db), false)
 }
 
 impl Shared {
     pub(crate) fn new() -> crate::Result<Self> {
-        let fonts = FontSystem::new();
+        let (fonts, full_db) = fast_font_system();
         let has_inter = fonts.db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case("Inter")));
         let default_fam = if has_inter { Some("Inter".to_string()) } else { None };
         Ok(Self {
@@ -58,7 +169,30 @@ impl Shared {
             locale: RefCell::new(String::new()),
             widths: RefCell::new(HashMap::new()),
             cut: RefCell::new(None),
+            full_db: Cell::new(full_db),
         })
+    }
+    /// Load a user-chosen font family on demand (first via fast `fc-match`, then full system scan).
+    fn ensure_family_loaded(&self, name: &str) {
+        if name.is_empty() || self.has_family(name) {
+            return;
+        }
+        let mut seen = HashSet::new();
+        {
+            let mut fs = self.fonts.borrow_mut();
+            for pat in [name.to_string(), format!("{name}:weight=semibold"), format!("{name}:weight=bold")] {
+                for p in fc_match_files(&pat, 2) {
+                    if let Some(dir) = p.parent() {
+                        load_font_dir_shallow(fs.db_mut(), &mut seen, dir);
+                    } else {
+                        load_font_file(fs.db_mut(), &mut seen, &p);
+                    }
+                }
+            }
+        }
+        if !self.has_family(name) && !self.full_db.replace(true) {
+            self.fonts.borrow_mut().db_mut().load_system_fonts();
+        }
     }
     /// Language tag (such as `zh-TW` or `ja`) for text layout caches.
     pub fn set_locale(&self, tag: &str) {
@@ -74,6 +208,9 @@ impl Shared {
     }
     /// Empty name: use the system default sans-serif typeface (`Inter` if installed).
     pub fn set_family(&self, name: &str) {
+        if !name.is_empty() {
+            self.ensure_family_loaded(name);
+        }
         let resolved = if name.is_empty() || !self.has_family(name) {
             if self.has_family("Inter") { Some("Inter".to_string()) } else { None }
         } else {

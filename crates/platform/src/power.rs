@@ -2,7 +2,30 @@
 use crate::Post;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
+
+// 0 = unknown, 1 = Efficiency, 2 = Balanced, 3 = Performance
+static CACHED_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn store_cached_mode(m: Option<Mode>) {
+    let v = match m {
+        None => 0,
+        Some(Mode::Efficiency) => 1,
+        Some(Mode::Balanced) => 2,
+        Some(Mode::Performance) => 3,
+    };
+    CACHED_MODE.store(v, Relaxed);
+}
+
+fn load_cached_mode() -> Option<Mode> {
+    match CACHED_MODE.load(Relaxed) {
+        1 => Some(Mode::Efficiency),
+        2 => Some(Mode::Balanced),
+        3 => Some(Mode::Performance),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Battery {
@@ -42,7 +65,9 @@ pub fn battery() -> Option<Battery> {
     let percent = read_u64(&bp.join("capacity"))?.min(100) as u8;
     let status = std::fs::read_to_string(bp.join("status")).unwrap_or_default();
     let charging = status.trim().eq_ignore_ascii_case("Charging");
-    let saver = mode() == Some(Mode::Efficiency);
+    // Use cached power profile from the background `schemes()` thread so reading battery never
+    // blocks the UI/startup thread on `powerprofilesctl` / system D-Bus.
+    let saver = load_cached_mode() == Some(Mode::Efficiency);
     let now = read_u64(&bp.join("energy_now")).or_else(|| read_u64(&bp.join("charge_now")));
     let rate = read_u64(&bp.join("power_now")).or_else(|| read_u64(&bp.join("current_now")));
     let minutes = match (now, rate) {
@@ -64,12 +89,14 @@ pub fn mode() -> Option<Mode> {
     if !out.status.success() {
         return None;
     }
-    match String::from_utf8_lossy(&out.stdout).trim() {
+    let res = match String::from_utf8_lossy(&out.stdout).trim() {
         "power-saver" => Some(Mode::Efficiency),
         "balanced" => Some(Mode::Balanced),
         "performance" => Some(Mode::Performance),
         _ => None,
-    }
+    };
+    store_cached_mode(res);
+    res
 }
 
 pub fn set_mode(m: Mode) -> bool {
@@ -78,7 +105,11 @@ pub fn set_mode(m: Mode) -> bool {
         Mode::Balanced => "balanced",
         Mode::Performance => "performance",
     };
-    Command::new("powerprofilesctl").args(["set", name]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    let ok = Command::new("powerprofilesctl").args(["set", name]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if ok {
+        store_cached_mode(Some(m));
+    }
+    ok
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

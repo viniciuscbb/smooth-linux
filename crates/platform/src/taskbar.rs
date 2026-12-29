@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
@@ -139,6 +140,11 @@ export default class SmoothHidePanelExtension extends Extension {
 
 static TOP_BAR_NEEDS_RELOAD: AtomicBool = AtomicBool::new(false);
 static HIDDEN_IN_SESSION: AtomicBool = AtomicBool::new(false);
+static TASKBAR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn tb_lock() -> &'static Mutex<()> {
+    TASKBAR_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
@@ -321,6 +327,7 @@ fn apply_saved_hide() {
 }
 
 pub fn hide() {
+    let _guard = tb_lock().lock();
     if HIDDEN_IN_SESSION.load(Relaxed) && hidden() {
         return;
     }
@@ -359,6 +366,15 @@ pub fn hide() {
     HIDDEN_IN_SESSION.store(true, Relaxed);
 }
 
+/// Hide the desktop taskbar/top bar on a background worker thread so Smooth's first frame never
+/// waits on GNOME Shell D-Bus calls during login/boot.
+pub fn hide_async(on_done: impl FnOnce() + Send + 'static) {
+    crate::util::thread("taskbar-hide", move || {
+        hide();
+        on_done();
+    });
+}
+
 pub fn cover() {
     if hidden() && TOP_BAR_NEEDS_RELOAD.load(Relaxed) && hide_panel_loaded() {
         let _ = ext_cmd("enable", HIDE_PANEL_UUID);
@@ -375,6 +391,7 @@ pub fn give_back(_time: Duration) {
 }
 
 pub fn restore() {
+    let _guard = tb_lock().lock();
     crate::keys::restore_gnome_keys();
     HIDDEN_IN_SESSION.store(false, Relaxed);
     TOP_BAR_NEEDS_RELOAD.store(false, Relaxed);
@@ -382,11 +399,11 @@ pub fn restore() {
     for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(uuid) = line.strip_prefix(DISABLE_PREFIX) {
             let _ = ext_cmd("disable", uuid);
-            if uuid == HIDE_PANEL_UUID {
-                remove_from_gsettings(uuid);
-            }
-        } else {
-            let _ = ext_cmd("enable", line);
+            // Always clear from dconf/gsettings too, even if GNOME Shell D-Bus is already shutting down.
+            remove_from_gsettings(uuid);
+        } else if !ext_cmd("enable", line) {
+            // During logout/reboot GNOME Shell may already have exited; ensure dconf re-enables the native dock for next boot.
+            ensure_enabled_in_gsettings(line);
         }
     }
     let _ = std::fs::remove_file(note());
