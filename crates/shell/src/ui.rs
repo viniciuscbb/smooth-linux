@@ -418,11 +418,13 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, audio: Option<bool>, r: 
         }
     }
     if let Some(muted) = audio {
-        let d = (r.w * 0.48).clamp(11.5, 15.0);
-        let cx = r.right() - d * 0.42;
-        let cy = r.bottom() - d * 0.42;
+        let d = (r.w * 0.44).clamp(10.5, 13.8);
+        let halo_pad = 1.25;
+        let outer = d * 0.5 + halo_pad;
+        let cx = r.right() - outer - 0.5;
+        let cy = r.bottom() - outer - 0.5;
         let halo = if c.dark { smooth_core::color::rgb(0x101218).alpha(0.92) } else { Color::WHITE.alpha(0.96) };
-        p.circle(cx, cy, d * 0.5 + 1.4, halo);
+        p.circle(cx, cy, outer, halo);
         let fill = if muted { c.raised.mix(c.dim, 0.25) } else { c.accent };
         p.circle(cx, cy, d * 0.5, fill);
         let badge = rect(cx - d * 0.5, cy - d * 0.5, d, d);
