@@ -28,21 +28,66 @@ pub struct Session {
 pub struct Sound {
     pub volume: f32,
     pub muted: bool,
+    /// All microphones muted (`None` if there is no capture device).
+    pub quiet: Option<bool>,
     pub device: String,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
+    /// Set briefly when `SessionStep` changes an app's volume: `(exe, volume 0..=1)`.
+    pub stepped: Option<(String, f32)>,
 }
 
 pub enum Cmd {
     Refresh,
     Volume(f32),
     Step(i32),
+    Chime,
     ToggleMute,
     Device(String),
     Session(String, f32),
     SessionStep(String, i32),
     SessionMute(String, bool),
     Watch(bool),
+    WatchMicrophones(bool),
+    MuteMicrophones(bool),
+}
+
+static RINGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Start or stop a repeating timer alarm sound using standard Linux sound tools.
+pub fn ring(on: bool) {
+    let was = RINGING.swap(on, Relaxed);
+    if !on || was {
+        return;
+    }
+    crate::util::thread("alarm-ring", move || {
+        while RINGING.load(Relaxed) {
+            let played = Command::new("canberra-gtk-play")
+                .args(["-i", "alarm-clock-elapsed"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !played {
+                let _ = Command::new("paplay")
+                    .arg("/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            for _ in 0..12 {
+                if !RINGING.load(Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+fn mic_muted() -> Option<bool> {
+    let out = wpctl(&["get-volume", "@DEFAULT_AUDIO_SOURCE@"])?;
+    Some(out.contains("[MUTED]"))
 }
 
 fn wpctl(args: &[&str]) -> Option<String> {
@@ -218,9 +263,11 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut stream_ids: HashMap<String, Vec<u32>> = HashMap::new();
         let mut last_pw = Instant::now() - Duration::from_secs(60);
         let mut watch = false;
+        let mut watch_mics = false;
         let mut force_pw = true;
         let mut cmd = Some(Cmd::Refresh);
         loop {
+            let mut stepped: Option<(String, f32)> = None;
             if let Some(c) = cmd.take() {
                 match c {
                     Cmd::Volume(x) => {
@@ -238,6 +285,13 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     Cmd::Step(n) => {
                         let sign = if n >= 0 { format!("{}%+", n) } else { format!("{}%-", -n) };
                         let _ = wpctl(&["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &sign]);
+                    }
+                    Cmd::Chime => {
+                        let _ = Command::new("canberra-gtk-play")
+                            .args(["-i", "audio-volume-change"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
                     }
                     Cmd::ToggleMute => {
                         let _ = wpctl(&["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]);
@@ -283,6 +337,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                                 if delta_pct > 0 {
                                     s.muted = false;
                                 }
+                                stepped = Some((exe, s.volume));
                             }
                         } else {
                             force_pw = true;
@@ -305,12 +360,19 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                             force_pw = true;
                         }
                     }
+                    Cmd::WatchMicrophones(w) => {
+                        watch_mics = w;
+                    }
+                    Cmd::MuteMicrophones(m) => {
+                        let _ = wpctl(&["set-mute", "@DEFAULT_AUDIO_SOURCE@", if m { "1" } else { "0" }]);
+                    }
                     Cmd::Refresh => {
                         force_pw = true;
                     }
                 }
             }
             let (volume, muted) = get_volume("@DEFAULT_AUDIO_SINK@");
+            let quiet = if watch_mics || last.quiet.is_some() { mic_muted() } else { None };
             // Keep per-app audio streams fresh for dock audio indicators & wheel scrolling with minimal cost.
             let pw_interval = if watch {
                 Duration::from_millis(1100)
@@ -332,12 +394,14 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             let now = Sound {
                 volume,
                 muted,
+                quiet,
                 device: cached_device.clone(),
                 devices: cached_devices.clone(),
                 sessions: cached_sessions.clone(),
+                stepped,
             };
-            if now != last {
-                last = now.clone();
+            if now != last || now.stepped.is_some() {
+                last = Sound { stepped: None, ..now.clone() };
                 post(now);
             }
             let wait = if watch { Duration::from_millis(1100) } else { Duration::from_millis(2200) };

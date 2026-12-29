@@ -196,7 +196,7 @@ fn crop(src: &Pixels, tw: u32, th: u32) -> Pixels {
     Pixels { w: tw, h: th, bgra }
 }
 
-pub fn set(path: &str) -> bool {
+pub fn set(path: &str, _x: i32, _y: i32) -> bool {
     let uri = format!("file://{path}");
     let ok1 = gsettings_set("org.gnome.desktop.background", "picture-uri", &uri);
     let ok2 = gsettings_set("org.gnome.desktop.background", "picture-uri-dark", &uri);

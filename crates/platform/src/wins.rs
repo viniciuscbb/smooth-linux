@@ -1,10 +1,13 @@
 //! X11 EWMH window listing, activation, moving between monitors, closing, minimizing, fullscreen detection, and watching.
-use crate::util::{file_stem, monitors};
+use crate::util::{file_stem, gsettings_get, monitors};
 use crate::Post;
-use smooth_core::layout::land;
+use smooth_core::config::Profile;
+use smooth_core::layout::{land, Sides};
+use smooth_core::tasks::Aside;
 use smooth_core::{rect, Rect};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, Property};
@@ -154,8 +157,63 @@ pub fn title(h: isize) -> String {
     with_x11(|wx| Some(win_title_cached(wx, h as u32))).unwrap_or_default()
 }
 
+/// Whether window `h` lives on a different virtual desktop than the active one.
+pub fn elsewhere(h: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    with_x11(|wx| {
+        let wm_desk = cached_atom(wx, b"_NET_WM_DESKTOP")?;
+        let cur_desk = cached_atom(wx, b"_NET_CURRENT_DESKTOP")?;
+        let wd = get_prop_u32_vec(&wx.conn, h as u32, wm_desk).first().copied()?;
+        let cd = get_prop_u32_vec(&wx.conn, wx.root, cur_desk).first().copied()?;
+        Some(wd != 0xFFFF_FFFF && wd != cd)
+    })
+    .unwrap_or(false)
+}
+
+/// Whether the bar and Alt+Tab show windows from all workspaces by default (GNOME settings).
+pub fn all_desktops() -> (bool, bool) {
+    let switcher_all = gsettings_get("org.gnome.shell.app-switcher", "current-workspace-only")
+        .is_some_and(|v| v == "false");
+    let dock_all = gsettings_get("org.gnome.shell.extensions.dash-to-dock", "isolate-workspaces")
+        .is_some_and(|v| v == "false");
+    (dock_all, switcher_all)
+}
+
+pub fn front_is_locked() -> bool {
+    false
+}
+
+/// Whether `h` is a normal app window (not a dock, desktop, or skip-taskbar popup).
+pub fn stays(h: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    with_x11(|wx| {
+        let wid = h as u32;
+        let skip_tb = cached_atom(wx, b"_NET_WM_STATE_SKIP_TASKBAR").unwrap_or(0);
+        let dock_t = cached_atom(wx, b"_NET_WM_WINDOW_TYPE_DOCK").unwrap_or(0);
+        let desktop_t = cached_atom(wx, b"_NET_WM_WINDOW_TYPE_DESKTOP").unwrap_or(0);
+        let states = win_states_cached(wx, wid);
+        if states.contains(&skip_tb) {
+            return Some(false);
+        }
+        let wtypes = win_type_cached(wx, wid);
+        if wtypes.contains(&dock_t) || wtypes.contains(&desktop_t) {
+            return Some(false);
+        }
+        Some(!win_title_cached(wx, wid).is_empty())
+    })
+    .unwrap_or(false)
+}
+
+pub fn profile(_h: isize, _app: &str) -> Option<Profile> {
+    None
+}
+
 impl Lister {
-    pub fn list(&self) -> Vec<Win> {
+    pub fn list(&self, all_desktops: bool) -> Vec<(Win, Option<Aside>)> {
         let owners_ref = &self.owners;
         with_x11(|wx| {
             let client_list = cached_atom(wx, b"_NET_CLIENT_LIST_STACKING")
@@ -164,6 +222,13 @@ impl Lister {
             let hidden = cached_atom(wx, b"_NET_WM_STATE_HIDDEN").unwrap_or(0);
             let dock_t = cached_atom(wx, b"_NET_WM_WINDOW_TYPE_DOCK").unwrap_or(0);
             let desktop_t = cached_atom(wx, b"_NET_WM_WINDOW_TYPE_DESKTOP").unwrap_or(0);
+            let wm_desk = cached_atom(wx, b"_NET_WM_DESKTOP").unwrap_or(0);
+            let cur_desk = if all_desktops {
+                None
+            } else {
+                cached_atom(wx, b"_NET_CURRENT_DESKTOP")
+                    .and_then(|a| get_prop_u32_vec(&wx.conn, wx.root, a).first().copied())
+            };
             let my_pid = std::process::id();
             let mons = monitors();
             let mut wins = get_prop_u32_vec(&wx.conn, wx.root, client_list);
@@ -172,10 +237,6 @@ impl Lister {
             let mut owners = owners_ref.borrow_mut();
             let mut out = vec![];
             for wid in wins {
-                let states = win_states_cached(wx, wid);
-                if states.contains(&skip_tb) {
-                    continue;
-                }
                 let wtypes = win_type_cached(wx, wid);
                 if wtypes.contains(&dock_t) || wtypes.contains(&desktop_t) {
                     continue;
@@ -184,10 +245,19 @@ impl Lister {
                 if pid == my_pid {
                     continue;
                 }
+                if let (Some(cd), true) = (cur_desk, wm_desk != 0) {
+                    if let Some(wd) = get_prop_u32_vec(&wx.conn, wid, wm_desk).first().copied() {
+                        if wd != 0xFFFF_FFFF && wd != cd {
+                            continue;
+                        }
+                    }
+                }
                 let t = win_title_cached(wx, wid);
                 if t.is_empty() {
                     continue;
                 }
+                let states = win_states_cached(wx, wid);
+                let aside = states.contains(&skip_tb).then_some(Aside::Asked);
                 let o = owners
                     .entry(wid as isize)
                     .or_insert_with(|| Owner {
@@ -203,22 +273,38 @@ impl Lister {
                     })
                     .or_else(|| mons.first().map(|m| m.id))
                     .unwrap_or(1);
-                out.push(Win {
-                    hwnd: wid as isize,
-                    title: t,
-                    aumid: o.aumid,
-                    exe: o.exe,
-                    pid: o.pid,
-                    minimized: states.contains(&hidden),
-                    monitor,
-                });
+                out.push((
+                    Win {
+                        hwnd: wid as isize,
+                        title: t,
+                        aumid: o.aumid,
+                        exe: o.exe,
+                        pid: o.pid,
+                        minimized: states.contains(&hidden),
+                        monitor,
+                    },
+                    aside,
+                ));
             }
-            let live: HashSet<isize> = out.iter().map(|w| w.hwnd).collect();
+            let live: HashSet<isize> = out.iter().map(|(w, _)| w.hwnd).collect();
             owners.retain(|k, _| live.contains(k));
             Some(out)
         })
         .unwrap_or_default()
     }
+}
+
+pub fn monitor_of(h: isize) -> isize {
+    let mons = monitors();
+    if h != 0 {
+        if let Some(r) = with_x11(|wx| win_rect(&wx.conn, wx.root, h as u32)) {
+            let (cx, cy) = (r.cx() as i32, r.cy() as i32);
+            if let Some(m) = mons.iter().find(|m| cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h) {
+                return m.id;
+            }
+        }
+    }
+    mons.first().map(|m| m.id).unwrap_or(1)
 }
 
 pub fn foreground() -> isize {
@@ -239,6 +325,30 @@ pub fn exists(h: isize) -> bool {
     }
     with_x11(|wx| Some(wx.conn.get_window_attributes(h as u32).is_ok_and(|c| c.reply().is_ok()))).unwrap_or(false)
 }
+
+pub fn minimized(h: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    with_x11(|wx| {
+        let hidden = cached_atom(wx, b"_NET_WM_STATE_HIDDEN")?;
+        Some(win_states_cached(wx, h as u32).contains(&hidden))
+    })
+    .unwrap_or(false)
+}
+
+pub fn is_consent(h: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    with_x11(|wx| {
+        let cls = win_class(&wx.conn, h as u32).to_lowercase();
+        Some(cls.contains("polkit") || cls.contains("gcr-prompter"))
+    })
+    .unwrap_or(false)
+}
+
+pub fn follow(_rooms: &[(isize, Sides, Sides)]) {}
 
 pub fn activate(h: isize) {
     front(h);
@@ -272,8 +382,13 @@ pub fn front(h: isize) {
 
 pub fn let_forward() {}
 
-pub static FOLLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static LIVE_WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static FOLLOW: AtomicBool = AtomicBool::new(false);
+pub static LIVE_WATCH: AtomicBool = AtomicBool::new(false);
+pub static NO_BANNERS: AtomicBool = AtomicBool::new(false);
+
+pub fn let_banner() -> bool {
+    false
+}
 
 pub fn pid(h: isize) -> u32 {
     if h == 0 {
@@ -333,6 +448,10 @@ pub fn move_to(h: isize, l: &Landing) -> bool {
     .unwrap_or(false)
 }
 
+pub fn peek(_target: Option<(isize, isize)>) -> bool {
+    false
+}
+
 pub fn minimize(h: isize) {
     if h == 0 {
         return;
@@ -360,6 +479,43 @@ pub fn resize(h: isize, up: bool) {
             }
         }
     });
+}
+
+/// Snap `h` to the left or right half of its monitor's work area.
+pub fn halve(h: isize, right: bool) {
+    if h == 0 || fullscreen(h).is_some() {
+        return;
+    }
+    let mon_id = monitor_of(h);
+    let mons = monitors();
+    let Some(m) = mons.iter().find(|m| m.id == mon_id).or_else(|| mons.first()) else { return };
+    let (wl, wt, wr, wb) = crate::taskbar::work_area(m.id).unwrap_or((m.x, m.y, m.x + m.w, m.y + m.h));
+    let mid = (wl + wr) / 2;
+    let (x, w) = if right { (mid, (wr - mid).max(64)) } else { (wl, (mid - wl).max(64)) };
+    let h_px = (wb - wt).max(64);
+    let _ = with_x11(|wx| {
+        let wid = h as u32;
+        if let (Some(max_h), Some(max_v)) = (cached_atom(wx, b"_NET_WM_STATE_MAXIMIZED_HORZ"), cached_atom(wx, b"_NET_WM_STATE_MAXIMIZED_VERT")) {
+            send_ewmh_cached(wx, wid, b"_NET_WM_STATE", [0, max_h, max_v, 2, 0]);
+        }
+        let flags = 0b0000_1111_0000_0000 | 2;
+        Some(send_ewmh_cached(wx, wid, b"_NET_MOVERESIZE_WINDOW", [flags, x as u32, wt as u32, w as u32, h_px as u32]))
+    });
+}
+
+/// Move `h` to the next monitor to the left or right.
+pub fn next_screen(h: isize, right: bool) {
+    let mut all = monitors();
+    if all.len() <= 1 {
+        return;
+    }
+    all.sort_by_key(|m| (m.x, m.y));
+    let cur = monitor_of(h);
+    let Some(at) = all.iter().position(|m| m.id == cur) else { return };
+    let next = &all[(at + if right { 1 } else { all.len() - 1 }) % all.len()];
+    if let Some(l) = landing(h, next.x + next.w / 2, next.y + next.h / 2) {
+        move_to(h, &l);
+    }
 }
 
 /// True when `process` currently owns an open popup/menu window not listed in `known`.
@@ -418,6 +574,55 @@ pub fn elevated(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+pub fn behind_desktop() -> Vec<isize> {
+    vec![]
+}
+
+pub fn lies_over(h: isize, ours: isize) -> bool {
+    if h == 0 || ours == 0 {
+        return false;
+    }
+    with_x11(|wx| {
+        let stack = cached_atom(wx, b"_NET_CLIENT_LIST_STACKING")?;
+        let wins = get_prop_u32_vec(&wx.conn, wx.root, stack);
+        let pos_h = wins.iter().position(|&w| w == h as u32)?;
+        let pos_ours = wins.iter().position(|&w| w == ours as u32)?;
+        Some(pos_h > pos_ours)
+    })
+    .unwrap_or(false)
+}
+
+pub fn scaled() -> Vec<isize> {
+    vec![]
+}
+
+pub fn fills(h: isize, monitor: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    let mons = monitors();
+    let Some(m) = mons.iter().find(|m| m.id == monitor) else { return false };
+    with_x11(|wx| {
+        let r = win_rect(&wx.conn, wx.root, h as u32)?;
+        Some(r.w >= m.w as f32 * 0.96 && r.h >= m.h as f32 * 0.96 && (r.x as i32) <= m.x + 8 && (r.y as i32) <= m.y + 8)
+    })
+    .unwrap_or(false)
+}
+
+pub fn start_host(_h: isize) -> bool {
+    false
+}
+
+pub fn start_open() -> bool {
+    false
+}
+
+pub fn presenting() -> bool {
+    game_running()
+}
+
+pub fn watch_xbox(_post: Post<bool>) {}
+
 pub fn fullscreen(h: isize) -> Option<isize> {
     if h == 0 {
         return None;
@@ -464,6 +669,7 @@ pub enum Change {
     Foreground,
     Moved,
     Taskbar,
+    Banner,
     Bubble(isize),
     /// A client window raised or cleared `_NET_WM_STATE_DEMANDS_ATTENTION` or ICCCM `WM_HINTS` UrgencyHint.
     Attention(isize, bool),
@@ -585,8 +791,8 @@ pub fn watch(post: Post<Change>) {
                 // and coalesce rapid ConfigureNotify bursts during fullscreen mode switches.
                 x11rb::protocol::Event::ConfigureNotify(cn)
                     if !cn.override_redirect
-                        && (FOLLOW.load(std::sync::atomic::Ordering::Relaxed)
-                            || LIVE_WATCH.load(std::sync::atomic::Ordering::Relaxed)) =>
+                        && (FOLLOW.load(Ordering::Relaxed)
+                            || LIVE_WATCH.load(Ordering::Relaxed)) =>
                 {
                     if last_moved.elapsed() >= std::time::Duration::from_millis(40) {
                         last_moved = std::time::Instant::now();
@@ -683,6 +889,10 @@ pub fn icon_for_app(app_id: &str, target_px: i32) -> Option<crate::image::Pixels
 
 pub fn describe(exe: &str) -> String {
     file_stem(exe)
+}
+
+pub fn says(_exe: &str, _what: &str) -> Option<String> {
+    None
 }
 
 #[cfg(test)]

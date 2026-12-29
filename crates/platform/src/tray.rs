@@ -10,7 +10,7 @@ use zbus::blocking::{Connection, Proxy};
 
 static TRAY_RUNNING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Icon {
     pub hwnd: isize,
     pub uid: u32,
@@ -31,10 +31,44 @@ impl Icon {
     }
 }
 
+pub type Badges = HashMap<isize, Arc<Pixels>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Going,
+    Paused,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub percent: u8,
+    pub pace: Pace,
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Icons(Vec<Icon>),
-    Balloon { hwnd: isize, title: String, body: String },
+    Badges(Badges),
+    Progress(HashMap<isize, Progress>),
+    Balloon { hwnd: isize, title: String, body: String, icon: Option<Icon> },
+}
+
+pub fn return_tasks() {}
+pub fn ask_again() {}
+pub fn balloon_clicked(_i: &Icon) -> bool {
+    false
+}
+pub fn window_pid(_w: isize) -> u32 {
+    0
+}
+
+#[derive(Default)]
+pub struct Hover;
+impl Hover {
+    pub fn to(&mut self, _i: &Icon, _x: i32, _y: i32, _place: smooth_core::Rect) {}
+    pub fn rest(&mut self) {}
+    pub fn end(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +162,7 @@ fn fetch_items(conn: &Connection, cache: &mut HashMap<String, (String, Option<Ar
         }
         .or_else(|| {
             let from_name = (!icon_name.is_empty()).then(|| {
-                crate::apps::icon(&icon_name, 32).or_else(|| {
+                crate::apps::icon(&icon_name, 32, false).or_else(|| {
                     let theme_path = proxy
                         .as_ref()
                         .and_then(|p| p.get_property::<String>("IconThemePath").ok())

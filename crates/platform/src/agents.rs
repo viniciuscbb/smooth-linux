@@ -47,3 +47,20 @@ pub fn link(root: &Path, thread: &str) -> Option<String> {
     let e = smooth_core::search::encode;
     Some(format!("t3code://threads/{}/{}", e(env.trim()), e(thread)))
 }
+
+/// Usage limits files written by T3 Code (when `wanted` is true).
+pub fn limits(wanted: bool) -> Option<Vec<String>> {
+    if !wanted {
+        return None;
+    }
+    let root = root()?;
+    let mut out = vec![];
+    for rel in ["userdata/limits.json", "limits.json"] {
+        if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            if !text.trim().is_empty() {
+                out.push(text);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}

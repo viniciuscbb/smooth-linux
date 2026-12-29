@@ -1107,7 +1107,7 @@ impl GpuSurface {
                 let rad = if radius > 0.0 { radius } else { *rr };
                 self.draw_shadow(tf, w, h, rad, *shadow_reach, *shadow_alpha, op, clip);
                 let sheen = if *over_blur { 0.09 } else { 0.12 };
-                self.draw_glass(tf, w, h, rad, bg_tex, *solid, *tint_top, *tint_bot, *rim, sheen, op, clip);
+                self.draw_glass(tf, w, h, rad, bg_tex, *solid, *tint_top, *tint_bot, rim.0, sheen, op, clip);
             }
             NodeContent::Wave { color, levels, .. } => {
                 if w > 0.0 && h > 0.0 {

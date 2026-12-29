@@ -45,22 +45,57 @@ pub mod vk {
     pub const VK_DELETE: VIRTUAL_KEY = VIRTUAL_KEY(0x2E);
     pub const VK_0: VIRTUAL_KEY = VIRTUAL_KEY(b'0' as u16);
     pub const VK_1: VIRTUAL_KEY = VIRTUAL_KEY(b'1' as u16);
+    pub const VK_2: VIRTUAL_KEY = VIRTUAL_KEY(b'2' as u16);
+    pub const VK_3: VIRTUAL_KEY = VIRTUAL_KEY(b'3' as u16);
+    pub const VK_4: VIRTUAL_KEY = VIRTUAL_KEY(b'4' as u16);
+    pub const VK_5: VIRTUAL_KEY = VIRTUAL_KEY(b'5' as u16);
+    pub const VK_6: VIRTUAL_KEY = VIRTUAL_KEY(b'6' as u16);
+    pub const VK_7: VIRTUAL_KEY = VIRTUAL_KEY(b'7' as u16);
+    pub const VK_8: VIRTUAL_KEY = VIRTUAL_KEY(b'8' as u16);
     pub const VK_9: VIRTUAL_KEY = VIRTUAL_KEY(b'9' as u16);
     pub const VK_A: VIRTUAL_KEY = VIRTUAL_KEY(b'A' as u16);
+    pub const VK_B: VIRTUAL_KEY = VIRTUAL_KEY(b'B' as u16);
     pub const VK_C: VIRTUAL_KEY = VIRTUAL_KEY(b'C' as u16);
     pub const VK_D: VIRTUAL_KEY = VIRTUAL_KEY(b'D' as u16);
     pub const VK_E: VIRTUAL_KEY = VIRTUAL_KEY(b'E' as u16);
+    pub const VK_F: VIRTUAL_KEY = VIRTUAL_KEY(b'F' as u16);
     pub const VK_G: VIRTUAL_KEY = VIRTUAL_KEY(b'G' as u16);
+    pub const VK_H: VIRTUAL_KEY = VIRTUAL_KEY(b'H' as u16);
     pub const VK_I: VIRTUAL_KEY = VIRTUAL_KEY(b'I' as u16);
+    pub const VK_J: VIRTUAL_KEY = VIRTUAL_KEY(b'J' as u16);
+    pub const VK_K: VIRTUAL_KEY = VIRTUAL_KEY(b'K' as u16);
     pub const VK_L: VIRTUAL_KEY = VIRTUAL_KEY(b'L' as u16);
     pub const VK_M: VIRTUAL_KEY = VIRTUAL_KEY(b'M' as u16);
+    pub const VK_N: VIRTUAL_KEY = VIRTUAL_KEY(b'N' as u16);
+    pub const VK_O: VIRTUAL_KEY = VIRTUAL_KEY(b'O' as u16);
     pub const VK_P: VIRTUAL_KEY = VIRTUAL_KEY(b'P' as u16);
+    pub const VK_Q: VIRTUAL_KEY = VIRTUAL_KEY(b'Q' as u16);
     pub const VK_R: VIRTUAL_KEY = VIRTUAL_KEY(b'R' as u16);
     pub const VK_S: VIRTUAL_KEY = VIRTUAL_KEY(b'S' as u16);
+    pub const VK_T: VIRTUAL_KEY = VIRTUAL_KEY(b'T' as u16);
+    pub const VK_U: VIRTUAL_KEY = VIRTUAL_KEY(b'U' as u16);
     pub const VK_V: VIRTUAL_KEY = VIRTUAL_KEY(b'V' as u16);
+    pub const VK_W: VIRTUAL_KEY = VIRTUAL_KEY(b'W' as u16);
     pub const VK_X: VIRTUAL_KEY = VIRTUAL_KEY(b'X' as u16);
+    pub const VK_Y: VIRTUAL_KEY = VIRTUAL_KEY(b'Y' as u16);
+    pub const VK_Z: VIRTUAL_KEY = VIRTUAL_KEY(b'Z' as u16);
     pub const VK_APPS: VIRTUAL_KEY = VIRTUAL_KEY(0x5D);
+    pub const VK_F1: VIRTUAL_KEY = VIRTUAL_KEY(0x70);
+    pub const VK_F2: VIRTUAL_KEY = VIRTUAL_KEY(0x71);
+    pub const VK_F3: VIRTUAL_KEY = VIRTUAL_KEY(0x72);
+    pub const VK_F4: VIRTUAL_KEY = VIRTUAL_KEY(0x73);
+    pub const VK_F5: VIRTUAL_KEY = VIRTUAL_KEY(0x74);
+    pub const VK_F6: VIRTUAL_KEY = VIRTUAL_KEY(0x75);
+    pub const VK_F7: VIRTUAL_KEY = VIRTUAL_KEY(0x76);
+    pub const VK_F8: VIRTUAL_KEY = VIRTUAL_KEY(0x77);
+    pub const VK_F9: VIRTUAL_KEY = VIRTUAL_KEY(0x78);
     pub const VK_F10: VIRTUAL_KEY = VIRTUAL_KEY(0x79);
+    pub const VK_F11: VIRTUAL_KEY = VIRTUAL_KEY(0x7A);
+    pub const VK_F12: VIRTUAL_KEY = VIRTUAL_KEY(0x7B);
+    pub const VK_OEM_PLUS: VIRTUAL_KEY = VIRTUAL_KEY(0xBB);
+    pub const VK_OEM_COMMA: VIRTUAL_KEY = VIRTUAL_KEY(0xBC);
+    pub const VK_OEM_MINUS: VIRTUAL_KEY = VIRTUAL_KEY(0xBD);
+    pub const VK_OEM_PERIOD: VIRTUAL_KEY = VIRTUAL_KEY(0xBE);
 }
 
 pub use vk::VIRTUAL_KEY;
@@ -70,6 +105,33 @@ pub enum Button {
     Left,
     Right,
     Middle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    Down,
+    Move,
+    Up,
+    Lost,
+}
+
+/// A turn of the wheel, or two fingers on a touchpad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wheel {
+    pub delta: i32,
+    pub fine: bool,
+}
+
+const LINE: f32 = 92.0 / 3.0;
+
+impl Wheel {
+    pub fn distance(self, lines: u32, h: f32) -> f32 {
+        -(self.delta as f32) / 120.0 * (lines as f32 * LINE).min(h)
+    }
+}
+
+pub fn wheel_lines() -> u32 {
+    3
 }
 
 /// Composition from an input method (such as Chinese, Japanese or Korean).
@@ -87,7 +149,9 @@ pub enum Ev {
     Press(isize, Button, i32, i32),
     Release(isize, Button, i32, i32),
     Lost,
-    Wheel(isize, i32, i32, i32),
+    Wheel(isize, Wheel, i32, i32),
+    Touch(isize, Touch, i32, i32),
+    Keyboard(isize, Option<(i32, i32, i32, i32)>),
     Key(u16),
     Char(char),
     Ime(Ime),
@@ -96,15 +160,19 @@ pub enum Ev {
     Clipboard,
     Settings(u32),
     Display,
+    Plugged,
     Resumed,
     Visible(bool),
     Power,
-    Strip,
+    Plan,
+    Saver(u8, bool),
+    Brightness(u8),
     Explorer,
+    Strip,
     Ending,
     Call(Call),
-    Drag(isize, Option<(i32, i32)>),
-    Drop(isize, Vec<String>, Option<String>),
+    Drag(isize, crate::drop::Load, Option<(i32, i32)>),
+    Drop(isize, crate::drop::Load, (i32, i32), Vec<String>, Vec<Vec<u8>>, Option<String>),
     Ask(isize, usize, crate::uia::Ask),
 }
 
@@ -401,10 +469,15 @@ fn sock_path() -> PathBuf {
 
 fn push_local(e: Ev) {
     if let Ok(mut q) = queue().lock() {
-        if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
-            if a == b {
+        match (&e, q.back_mut()) {
+            (Ev::Move(a, ..), Some(Ev::Move(b, ..))) | (Ev::Touch(a, Touch::Move, ..), Some(Ev::Touch(b, Touch::Move, ..))) if a == b => {
                 q.pop_back();
             }
+            (Ev::Wheel(a, new, x, y), Some(Ev::Wheel(b, was, u, v))) if (a, x, y) == (b, u, v) && was.delta.signum() == new.delta.signum() => {
+                *was = Wheel { delta: was.delta + new.delta, fine: was.fine || new.fine };
+                return;
+            }
+            _ => {}
         }
         q.push_back(e);
     }
@@ -716,13 +789,37 @@ pub fn present(win: isize, w: u32, h: u32, bgra: &[u8]) {
     present_rect(win, 0, 0, w, h, bgra);
 }
 
-pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
+pub fn aim(_at: Vec<(isize, [i16; 4])>) {}
+
+pub fn place(h: isize, x: i32, y: i32, w: i32, h_px: i32) {
+    if h == 0 {
+        return;
+    }
+    let Ok(mut guard) = xstate().lock() else { return };
+    let Some(xs) = guard.as_mut() else { return };
+    let _ = xs.conn.configure_window(
+        h as u32,
+        &xproto::ConfigureWindowAux::new()
+            .x(x)
+            .y(y)
+            .width(w.max(1) as u32)
+            .height(h_px.max(1) as u32),
+    );
+    let _ = xs.conn.flush();
+}
+
+pub fn region(input: isize, origin: (i32, i32), boxes: &[(i32, i32, i32, i32, i32)]) {
     let Ok(mut guard) = xstate().lock() else { return };
     let Some(xs) = guard.as_mut() else { return };
     let rects: Vec<Rectangle> = boxes
         .iter()
         .filter(|b| b.2 > b.0 && b.3 > b.1)
-        .map(|&(l, t, r, b, _)| Rectangle { x: l as i16, y: t as i16, width: (r - l) as u16, height: (b - t) as u16 })
+        .map(|&(l, t, r, b, _)| Rectangle {
+            x: (l - origin.0) as i16,
+            y: (t - origin.1) as i16,
+            width: (r - l) as u16,
+            height: (b - t) as u16,
+        })
         .collect();
     let _ = shape::rectangles(&xs.conn, SO::SET, SK::INPUT, xproto::ClipOrdering::UNSORTED, input as u32, 0, 0, &rects);
     let _ = xs.conn.flush();
@@ -750,6 +847,23 @@ pub fn raise(h: isize) {
     let Some(xs) = guard.as_mut() else { return };
     let _ = xs.conn.configure_window(h as u32, &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE));
     let _ = xs.conn.flush();
+}
+
+pub fn below(h: isize, other: isize) {
+    if h == 0 || other == 0 || h == other {
+        return;
+    }
+    let Ok(mut guard) = xstate().lock() else { return };
+    let Some(xs) = guard.as_mut() else { return };
+    let _ = xs.conn.configure_window(
+        h as u32,
+        &xproto::ConfigureWindowAux::new().sibling(other as u32).stack_mode(xproto::StackMode::BELOW),
+    );
+    let _ = xs.conn.flush();
+}
+
+pub fn keyboard(_h: isize, _on: bool) -> Result<bool> {
+    Ok(false)
 }
 
 pub fn destroy(h: isize) {
@@ -990,32 +1104,34 @@ pub fn pump_x11() {
         match ev {
             x11rb::protocol::Event::MotionNotify(m) => {
                 MODS.set(m.state.bits());
-                push_local(Ev::Move(m.event as isize, m.event_x as i32, m.event_y as i32));
+                push_local(Ev::Move(m.event as isize, m.root_x as i32, m.root_y as i32));
             }
             x11rb::protocol::Event::EnterNotify(e) => {
                 MODS.set(e.state.bits());
-                push_local(Ev::Move(e.event as isize, e.event_x as i32, e.event_y as i32));
+                push_local(Ev::Move(e.event as isize, e.root_x as i32, e.root_y as i32));
             }
             x11rb::protocol::Event::LeaveNotify(l) => {
                 push_local(Ev::Leave(l.event as isize));
             }
             x11rb::protocol::Event::ButtonPress(b) => {
                 MODS.set(b.state.bits());
+                let (rx, ry) = (b.root_x as i32, b.root_y as i32);
                 match b.detail {
-                    1 => push_local(Ev::Press(b.event as isize, Button::Left, b.event_x as i32, b.event_y as i32)),
-                    2 => push_local(Ev::Press(b.event as isize, Button::Middle, b.event_x as i32, b.event_y as i32)),
-                    3 => push_local(Ev::Press(b.event as isize, Button::Right, b.event_x as i32, b.event_y as i32)),
-                    4 => push_local(Ev::Wheel(b.event as isize, 120, b.event_x as i32, b.event_y as i32)),
-                    5 => push_local(Ev::Wheel(b.event as isize, -120, b.event_x as i32, b.event_y as i32)),
+                    1 => push_local(Ev::Press(b.event as isize, Button::Left, rx, ry)),
+                    2 => push_local(Ev::Press(b.event as isize, Button::Middle, rx, ry)),
+                    3 => push_local(Ev::Press(b.event as isize, Button::Right, rx, ry)),
+                    4 => push_local(Ev::Wheel(b.event as isize, Wheel { delta: 120, fine: false }, rx, ry)),
+                    5 => push_local(Ev::Wheel(b.event as isize, Wheel { delta: -120, fine: false }, rx, ry)),
                     _ => {}
                 }
             }
             x11rb::protocol::Event::ButtonRelease(b) => {
                 MODS.set(b.state.bits());
+                let (rx, ry) = (b.root_x as i32, b.root_y as i32);
                 match b.detail {
-                    1 => push_local(Ev::Release(b.event as isize, Button::Left, b.event_x as i32, b.event_y as i32)),
-                    2 => push_local(Ev::Release(b.event as isize, Button::Middle, b.event_x as i32, b.event_y as i32)),
-                    3 => push_local(Ev::Release(b.event as isize, Button::Right, b.event_x as i32, b.event_y as i32)),
+                    1 => push_local(Ev::Release(b.event as isize, Button::Left, rx, ry)),
+                    2 => push_local(Ev::Release(b.event as isize, Button::Middle, rx, ry)),
+                    3 => push_local(Ev::Release(b.event as isize, Button::Right, rx, ry)),
                     _ => {}
                 }
             }

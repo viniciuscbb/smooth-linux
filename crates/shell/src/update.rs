@@ -18,6 +18,8 @@ pub fn memory_file() -> PathBuf {
 
 pub fn clean() {}
 
+pub fn clean_beside(_exe: &std::path::Path) {}
+
 fn gh(args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then_some(out.stdout)

@@ -42,6 +42,18 @@ pub fn hwnd(h: isize) -> isize {
     h
 }
 
+pub fn read(path: impl AsRef<Path>) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+pub fn live_glass() -> bool {
+    true
+}
+
+pub fn see_behind(_h: isize) -> bool {
+    true
+}
+
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("SMOOTH_HOME") {
         return p.into();
@@ -120,6 +132,43 @@ pub fn decimal_comma() -> bool {
     )
 }
 
+pub fn thousand_points() -> bool {
+    decimal_comma()
+}
+
+pub fn zero_digit(_language: &str) -> Option<char> {
+    None
+}
+
+/// First day of the week for the current locale: `0` = Monday, `6` = Sunday.
+pub fn first_day() -> usize {
+    let raw = std::env::var("LC_TIME")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if raw.starts_with("en_us") || raw.starts_with("en_ca") || raw.starts_with("ja_") || raw.starts_with("ko_") || raw.starts_with("pt_br") {
+        6
+    } else {
+        0
+    }
+}
+
+pub fn short_date(d: smooth_core::date::Date) -> String {
+    let raw = std::env::var("LC_TIME")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if raw.starts_with("en_us") {
+        format!("{}/{}/{}", d.m, d.d, d.y)
+    } else if raw.starts_with("ja_") || raw.starts_with("zh_") || raw.starts_with("ko_") {
+        format!("{}/{:02}/{:02}", d.y, d.m, d.d)
+    } else {
+        format!("{:02}/{:02}/{}", d.d, d.m, d.y)
+    }
+}
+
 fn map_xkb_source(kind: &str, id: &str) -> Option<&'static str> {
     let base = id.split('+').next().unwrap_or(id).to_ascii_lowercase();
     if kind == "ibus" {
@@ -194,6 +243,44 @@ pub(crate) fn gsettings_set(schema: &str, key: &str, value: &str) -> bool {
 
 pub fn win11() -> bool {
     true
+}
+
+pub fn build() -> u32 {
+    26100
+}
+
+pub fn all_dark() -> bool {
+    system_look().dark
+}
+
+pub fn set_all_dark(dark: bool) {
+    let _ = gsettings_set("org.gnome.desktop.interface", "color-scheme", if dark { "prefer-dark" } else { "default" });
+}
+
+pub fn contrast() -> Option<smooth_core::color::Contrast> {
+    let high = gsettings_get("org.gnome.desktop.a11y.interface", "high-contrast")
+        .is_some_and(|v| v == "true");
+    if !high {
+        return None;
+    }
+    use smooth_core::color::rgb;
+    if system_look().dark {
+        Some(smooth_core::color::Contrast {
+            window: rgb(0x000000),
+            text: rgb(0xffffff),
+            highlight: rgb(0x8ee3f0),
+            highlight_text: rgb(0x000000),
+            link: rgb(0x75e9fc),
+        })
+    } else {
+        Some(smooth_core::color::Contrast {
+            window: rgb(0xffffff),
+            text: rgb(0x000000),
+            highlight: rgb(0x1c5e75),
+            highlight_text: rgb(0xffffff),
+            link: rgb(0x003c75),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,6 +442,19 @@ pub fn monitors() -> Vec<Monitor> {
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorName {
+    pub path: String,
+    pub label: String,
+}
+
+pub fn monitor_names() -> std::collections::HashMap<String, MonitorName> {
+    monitors()
+        .into_iter()
+        .map(|m| (m.name.clone(), MonitorName { path: m.name.clone(), label: m.name }))
+        .collect()
+}
+
 /// Active display refresh rate in Hz (from XRandR), clamped to `60..=120` Hz so animations
 /// match high-refresh monitors without excessive software CPU usage.
 pub fn refresh_hz() -> u32 {
@@ -490,16 +590,16 @@ pub fn linux_settings_cmd(target: &str) -> Option<(&'static str, &'static [&'sta
     Some(match page {
         "" => ("gnome-control-center", &[]),
         "display" => ("gnome-control-center", &["display"]),
-        "sound" => ("gnome-control-center", &["sound"]),
+        "sound" | "sound-devices" | "apps-volume" => ("gnome-control-center", &["sound"]),
         "bluetooth" => ("gnome-control-center", &["bluetooth"]),
-        "network-wifi" => ("gnome-control-center", &["wifi"]),
-        "network" => ("gnome-control-center", &["network"]),
+        "network-wifi" | "network-mobilehotspot" | "network-airplanemode" => ("gnome-control-center", &["wifi"]),
+        "network" | "network-vpn" => ("gnome-control-center", &["network"]),
         "personalization-background" => ("gnome-control-center", &["background"]),
         "personalization-colors" | "taskbar" => ("zorin-appearance", &[]),
         "appsfeatures" | "appsfeatures-app" | "defaultapps" => ("gnome-control-center", &["applications"]),
         "startupapps" => ("gnome-session-properties", &[]),
         "windowsupdate" => ("update-manager", &[]),
-        "powersleep" => ("gnome-control-center", &["power"]),
+        "powersleep" | "batterysaver" => ("gnome-control-center", &["power"]),
         "storagesense" => ("baobab", &[]),
         "mousetouchpad" => ("gnome-control-center", &["mouse"]),
         "easeofaccess-keyboard" => ("gnome-control-center", &["keyboard"]),
@@ -623,6 +723,51 @@ pub fn edit(path: &str) -> bool {
     open(path)
 }
 
+pub fn system(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "taskmgr.exe" => "gnome-system-monitor".into(),
+        "explorer.exe" => files(),
+        "control.exe" => "gnome-control-center".into(),
+        "cmd.exe" | "powershell.exe" | "wt.exe" => "x-terminal-emulator".into(),
+        "notepad.exe" => "gnome-text-editor".into(),
+        "calc.exe" => "gnome-calculator".into(),
+        _ => name.to_string(),
+    }
+}
+
+pub fn explorer() -> String {
+    files()
+}
+
+pub fn files() -> String {
+    for bin in ["nautilus", "nemo", "dolphin", "thunar", "pcmanfm"] {
+        if Command::new("which").arg(bin).stderr(Stdio::null()).output().is_ok_and(|o| o.status.success()) {
+            return bin.to_string();
+        }
+    }
+    "xdg-open".into()
+}
+
+pub fn empty_recycle_bin() {
+    let _ = spawn_detached("gio", &["trash", "--empty"]);
+}
+
+pub fn recycle(files: &[String]) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    let mut args = vec!["trash"];
+    for f in files {
+        args.push(f.as_str());
+    }
+    Command::new("gio")
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn reveal(path: &str) {
     let p = Path::new(path);
     let uri = format!("file://{}", path);
@@ -665,6 +810,49 @@ pub fn process_path(pid: u32) -> Option<String> {
     })
 }
 
+pub fn started(pid: u32) -> Option<SystemTime> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let ticks: u64 = stat[rparen + 2..].split_whitespace().nth(19)?.parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    let boot = crate::privacy::boot();
+    if boot == 0 {
+        return None;
+    }
+    Some(UNIX_EPOCH + Duration::from_secs(boot + ticks / hz))
+}
+
+pub fn ancestry(mut pid: u32) -> Vec<u32> {
+    let mut chain = vec![];
+    for _ in 0..32 {
+        if pid <= 1 || chain.contains(&pid) {
+            break;
+        }
+        chain.push(pid);
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { break };
+        let Some(rparen) = stat.rfind(')') else { break };
+        let Some(ppid) = stat[rparen + 2..].split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()) else { break };
+        pid = ppid;
+    }
+    chain
+}
+
+pub fn account_picture() -> Option<String> {
+    if let Some(h) = home_dir() {
+        let face = h.join(".face");
+        if face.is_file() {
+            return Some(face.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(u) = std::env::var("USER") {
+        let acc = PathBuf::from(format!("/var/lib/AccountsService/icons/{u}"));
+        if acc.is_file() {
+            return Some(acc.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 pub fn sha256(b: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(b);
@@ -673,7 +861,8 @@ pub fn sha256(b: &[u8]) -> String {
 }
 
 pub fn file_stem(path: &str) -> String {
-    Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    Path::new(base).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 pub fn idle_seconds() -> u32 {
@@ -717,8 +906,18 @@ pub mod session {
     pub fn sleep() {
         spawn("systemctl", &["suspend"]);
     }
-    pub fn restart() {
-        spawn("systemctl", &["reboot"]);
+    pub fn hibernate() {
+        spawn("systemctl", &["hibernate"]);
+    }
+    pub fn can_hibernate() -> bool {
+        std::fs::read_to_string("/sys/power/state").is_ok_and(|s| s.split_whitespace().any(|w| w == "disk"))
+    }
+    pub fn restart(recovery: bool) {
+        if recovery {
+            spawn("systemctl", &["reboot", "--firmware-setup"]);
+        } else {
+            spawn("systemctl", &["reboot"]);
+        }
     }
     pub fn shut_down() {
         spawn("systemctl", &["poweroff"]);
@@ -726,6 +925,16 @@ pub mod session {
 }
 
 pub fn give_back() {}
+
+/// Ends the current background thread without unwinding the whole process.
+pub fn end_thread() -> ! {
+    unsafe { libc::pthread_exit(std::ptr::null_mut()) }
+}
+
+/// Exits the process immediately with `code`.
+pub fn end_process(code: u32) -> ! {
+    std::process::exit(code as i32)
+}
 
 #[cfg(test)]
 mod tests {

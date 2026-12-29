@@ -1605,7 +1605,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "smooth-compose"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "cosmic-text",
  "libc",
@@ -1617,8 +1617,9 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
+ "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
  "smooth-shapes",
@@ -1627,11 +1628,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.6.0"
+version = "0.7.1"
 
 [[package]]
 name = "smooth-platform"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "image",
  "libc",
@@ -1648,14 +1649,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "image",
  "libc",

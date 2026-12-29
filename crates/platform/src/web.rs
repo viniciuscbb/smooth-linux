@@ -6,7 +6,11 @@ use std::time::Duration;
 const LIMIT: usize = 8 * 1024 * 1024;
 
 pub fn get(url: &str) -> Result<String> {
-    fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
+    get_up_to(url, LIMIT)
+}
+
+pub fn get_up_to(url: &str, limit: usize) -> Result<String> {
+    fetch(url, limit, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 pub fn missing(e: &Error) -> bool {

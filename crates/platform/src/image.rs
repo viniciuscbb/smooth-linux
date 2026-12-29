@@ -84,7 +84,7 @@ fn dynamic_to_pixels(img: DynamicImage, max: u32) -> Pixels {
 }
 
 pub fn load(path: &str, max: u32) -> Result<Pixels> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = crate::vault::read(path).map_err(|e| e.to_string())?;
     let low = path.to_lowercase();
     if low.ends_with(".svg") || low.ends_with(".svgz") {
         return load_svg(&bytes, if max > 0 { max } else { 128 });
@@ -117,7 +117,7 @@ pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
     Ok(dynamic_to_pixels(img, max))
 }
 
-pub fn save_png(path: &Path, p: &Pixels) -> Result<()> {
+pub fn png(p: &Pixels) -> Result<Vec<u8>> {
     let mut rgba = Vec::with_capacity(p.bgra.len());
     for px in p.bgra.chunks_exact(4) {
         let a = px[3];
@@ -131,7 +131,113 @@ pub fn save_png(path: &Path, p: &Pixels) -> Result<()> {
         }
     }
     let buf = image::RgbaImage::from_raw(p.w, p.h, rgba).ok_or_else(|| "invalid image buffer".to_string())?;
-    buf.save(path).map_err(|e| e.to_string())
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buf)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+pub fn save_png(path: &Path, p: &Pixels) -> Result<()> {
+    let data = png(p)?;
+    std::fs::write(path, data).map_err(|e| e.to_string())
+}
+
+/// Invert a dark monochrome tray icon so it reads clearly on dark glass. Returns `None` if already bright or colourful.
+pub fn for_dark(p: &Pixels) -> Option<Pixels> {
+    let mut total = 0u64;
+    let mut lum_sum = 0u64;
+    let mut sat_sum = 0u64;
+    for px in p.bgra.chunks_exact(4) {
+        let a = px[3] as u64;
+        if a < 24 {
+            continue;
+        }
+        let b = (px[0] as u64 * 255 / a).min(255);
+        let g = (px[1] as u64 * 255 / a).min(255);
+        let r = (px[2] as u64 * 255 / a).min(255);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        lum_sum += (r * 299 + g * 587 + b * 114) / 1000;
+        sat_sum += max - min;
+        total += 1;
+    }
+    if total == 0 || lum_sum / total > 80 || sat_sum / total > 35 {
+        return None;
+    }
+    let mut bgra = p.bgra.clone();
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3];
+        px[0] = a.saturating_sub(px[0]);
+        px[1] = a.saturating_sub(px[1]);
+        px[2] = a.saturating_sub(px[2]);
+    }
+    Some(Pixels { w: p.w, h: p.h, bgra })
+}
+
+/// Invert a light monochrome tray icon so it reads clearly on light glass. Returns `None` if already dark or colourful.
+pub fn for_light(p: &Pixels) -> Option<Pixels> {
+    let mut total = 0u64;
+    let mut lum_sum = 0u64;
+    let mut sat_sum = 0u64;
+    for px in p.bgra.chunks_exact(4) {
+        let a = px[3] as u64;
+        if a < 24 {
+            continue;
+        }
+        let b = (px[0] as u64 * 255 / a).min(255);
+        let g = (px[1] as u64 * 255 / a).min(255);
+        let r = (px[2] as u64 * 255 / a).min(255);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        lum_sum += (r * 299 + g * 587 + b * 114) / 1000;
+        sat_sum += max - min;
+        total += 1;
+    }
+    if total == 0 || lum_sum / total < 190 || sat_sum / total > 35 {
+        return None;
+    }
+    let mut bgra = p.bgra.clone();
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3];
+        px[0] = a.saturating_sub(px[0]);
+        px[1] = a.saturating_sub(px[1]);
+        px[2] = a.saturating_sub(px[2]);
+    }
+    Some(Pixels { w: p.w, h: p.h, bgra })
+}
+
+/// Round off the corners of a full-square icon (e.g. games) smoothly.
+pub fn round_off(mut p: Pixels) -> Pixels {
+    let (w, h) = (p.w as usize, p.h as usize);
+    if w < 8 || h < 8 {
+        return p;
+    }
+    // Only round off icons whose four corners are mostly opaque.
+    let corners = [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)];
+    if !corners.iter().all(|&(x, y)| p.bgra[(y * w + x) * 4 + 3] > 200) {
+        return p;
+    }
+    let r = (w.min(h) as f32 * 0.22).max(2.0);
+    let (fw, fh) = (w as f32, h as f32);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let dx = (r - fx).max(0.0).max(fx - (fw - r));
+            let dy = (r - fy).max(0.0).max(fy - (fh - r));
+            if dx > 0.0 && dy > 0.0 {
+                let d = dx.hypot(dy) - r;
+                if d > -0.5 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    let i = (y * w + x) * 4;
+                    for c in 0..4 {
+                        p.bgra[i + c] = (p.bgra[i + c] as f32 * cov).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+    p
 }
 
 pub fn trim(p: Pixels) -> Pixels {

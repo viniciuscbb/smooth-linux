@@ -96,6 +96,18 @@ pub fn read(_owner: isize) -> Option<Clip> {
     read_changed(0, &mut 0)
 }
 
+pub fn read_text(_owner: isize) -> Option<String> {
+    cmd_out("xclip", &["-selection", "clipboard", "-o"]).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+pub fn reader() -> isize {
+    0
+}
+
+pub fn write_secret(owner: isize, t: &str) -> bool {
+    write(owner, &Clip::Text(t.to_string()))
+}
+
 pub fn read_changed(_owner: isize, last: &mut u32) -> Option<Clip> {
     if owner_program().as_deref().is_some_and(is_password_manager) {
         return None;

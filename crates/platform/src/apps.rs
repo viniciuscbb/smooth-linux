@@ -17,7 +17,9 @@ pub struct App {
     pub id: String,
     pub name: String,
     pub target: String,
+    pub shared: bool,
     pub place: String,
+    pub folder: String,
     pub remove: Remove,
 }
 
@@ -27,6 +29,7 @@ struct DesktopMeta {
     try_exec: String,
     path: String,
     icon: String,
+    categories: String,
     terminal: bool,
     dbus_activatable: bool,
     startup_wm: String,
@@ -64,7 +67,44 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
-fn desktop_dirs() -> Vec<PathBuf> {
+pub(crate) fn xdg_user_dir(key: &str) -> Option<PathBuf> {
+    let h = home_dir()?;
+    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| h.join(".config"))
+        .join("user-dirs.dirs");
+    if let Ok(text) = std::fs::read_to_string(cfg) {
+        let prefix = format!("{key}=");
+        for line in text.lines() {
+            let s = line.trim();
+            if let Some(rest) = s.strip_prefix(&prefix) {
+                let raw = rest.trim().trim_matches('"');
+                let expanded = if let Some(tail) = raw.strip_prefix("$HOME/") {
+                    h.join(tail)
+                } else if raw == "$HOME" {
+                    h.clone()
+                } else {
+                    PathBuf::from(raw)
+                };
+                if !expanded.as_os_str().is_empty() {
+                    return Some(expanded);
+                }
+            }
+        }
+    }
+    let fallback = match key {
+        "XDG_DOWNLOAD_DIR" => "Downloads",
+        "XDG_DESKTOP_DIR" => "Desktop",
+        "XDG_DOCUMENTS_DIR" => "Documents",
+        "XDG_PICTURES_DIR" => "Pictures",
+        "XDG_MUSIC_DIR" => "Music",
+        "XDG_VIDEOS_DIR" => "Videos",
+        _ => return None,
+    };
+    Some(h.join(fallback))
+}
+
+pub(crate) fn desktop_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![];
     if let Some(h) = home_dir() {
         push_unique_dir(&mut dirs, h.join(".local/share/applications"));
@@ -99,6 +139,7 @@ fn parse_desktop(path: &Path, is_ghost: bool) -> Option<(String, DesktopMeta)> {
     let mut try_exec = String::new();
     let mut workdir = String::new();
     let mut icon = String::new();
+    let mut categories = String::new();
     let mut startup_wm = String::new();
     let mut flatpak_id = String::new();
     let mut source_id: Option<String> = None;
@@ -133,6 +174,7 @@ fn parse_desktop(path: &Path, is_ghost: bool) -> Option<(String, DesktopMeta)> {
             "TryExec" => try_exec = val.to_string(),
             "Path" => workdir = val.to_string(),
             "Icon" => icon = val.to_string(),
+            "Categories" => categories = val.to_string(),
             "StartupWMClass" => startup_wm = val.to_string(),
             "X-Flatpak" => flatpak_id = val.to_string(),
             "DBusActivatable" => dbus_activatable = val.eq_ignore_ascii_case("true"),
@@ -159,6 +201,7 @@ fn parse_desktop(path: &Path, is_ghost: bool) -> Option<(String, DesktopMeta)> {
             try_exec,
             path: workdir,
             icon,
+            categories,
             terminal,
             dbus_activatable,
             startup_wm,
@@ -298,11 +341,14 @@ pub fn installed() -> Vec<App> {
                 } else {
                     Remove::No
                 };
+                let shared = home_dir().is_none_or(|h| !dir.starts_with(&h));
                 out.push(App {
                     id: id.clone(),
                     name: m.name.clone(),
                     target: prog,
+                    shared,
                     place: dir.to_string_lossy().into_owned(),
+                    folder: String::new(),
                     remove,
                 });
             }
@@ -328,6 +374,65 @@ pub fn installed() -> Vec<App> {
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     out
+}
+
+/// Group Start menu apps into GNOME / Zorin app folders when configured.
+pub fn sort_into_folders(apps: &mut [App]) {
+    let raw = gsettings_get("org.gnome.desktop.app-folders", "folder-children").unwrap_or_default();
+    let children: Vec<String> = raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if children.is_empty() {
+        return;
+    }
+    let parse_list = |s: String| -> Vec<String> {
+        s.trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(|p| p.trim().trim_matches('\'').trim_matches('"').to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    let mut folders: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = vec![];
+    for child in children {
+        let schema = format!("org.gnome.desktop.app-folders.folder:/org/gnome/desktop/app-folders/folders/{child}/");
+        let name = gsettings_get(&schema, "name").unwrap_or_else(|| child.clone());
+        // Skip `.directory` placeholders if untranslated; use a readable folder title.
+        let title = name.strip_suffix(".directory").unwrap_or(&name).replace("X-GNOME-", "").replace('-', " ").trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let app_list = gsettings_get(&schema, "apps").map(parse_list).unwrap_or_default();
+        let cats = gsettings_get(&schema, "categories").map(parse_list).unwrap_or_default();
+        let excluded = gsettings_get(&schema, "excluded-apps").map(parse_list).unwrap_or_default();
+        folders.push((title, app_list, cats, excluded));
+    }
+    if folders.is_empty() {
+        return;
+    }
+    let metas = meta_map().lock().ok().map(|g| g.clone()).unwrap_or_default();
+    for app in apps.iter_mut() {
+        if app.id.starts_with(STEAM) {
+            continue;
+        }
+        let app_cats: Vec<&str> = metas
+            .get(&app.id)
+            .map(|m| m.categories.split(';').filter(|c| !c.is_empty()).collect())
+            .unwrap_or_default();
+        for (title, app_list, cats, excluded) in &folders {
+            if excluded.iter().any(|e| e == &app.id) {
+                continue;
+            }
+            let by_id = app_list.iter().any(|a| a == &app.id);
+            let by_cat = !cats.is_empty() && cats.iter().any(|c| app_cats.iter().any(|ac| ac.eq_ignore_ascii_case(c)));
+            if by_id || by_cat {
+                app.folder = title.clone();
+                break;
+            }
+        }
+    }
 }
 
 pub fn listed(_e: &Entry) -> bool {
@@ -667,7 +772,7 @@ pub fn has_icon(id: &str) -> bool {
     resolve_icon_path(id).is_some()
 }
 
-pub fn icon(id: &str, px: i32) -> Option<Pixels> {
+pub fn icon(id: &str, px: i32, _light: bool) -> Option<Pixels> {
     if let Some(app_id) = id.strip_prefix(STEAM) {
         if let Some(p) = resolve_icon_path(&format!("steam_icon_{app_id}")) {
             return image::load(&p, px.max(32) as u32).ok().map(image::trim);
@@ -733,7 +838,7 @@ pub fn sender_name(id: &str) -> String {
 }
 
 pub fn sender_icon(id: &str) -> Option<Pixels> {
-    icon(id, 64)
+    icon(id, 64, false)
 }
 
 /// If a `DBusActivatable=true` app (e.g. Telegram minimized to the system tray) already owns its
@@ -816,6 +921,99 @@ pub fn launch(id: &str, admin: bool) -> bool {
         }
     }
     crate::util::run(id, "", admin)
+}
+
+/// Whether files can be handed to `id`.
+pub fn opens_files(id: &str) -> bool {
+    !id.starts_with(STEAM)
+}
+
+/// Open `files` with an application identified by `.desktop` `id` or executable `exe`.
+pub fn open_files(id: &str, exe: &str, files: &[String]) -> bool {
+    if files.is_empty() {
+        return launch(id, false);
+    }
+    if let Some((_, m)) = find_meta(id) {
+        let (prog, mut args, envs) = clean_exec_env(&m.exec);
+        let cwd = (!m.path.is_empty()).then(|| PathBuf::from(&m.path));
+        if !prog.is_empty() {
+            let is_flatpak = Path::new(&prog)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|b| b.eq_ignore_ascii_case("flatpak"));
+            if is_flatpak {
+                args.push("--file-forwarding".into());
+                args.push("@@".into());
+                args.extend(files.iter().cloned());
+                args.push("@@".into());
+            } else {
+                args.extend(files.iter().cloned());
+            }
+            return crate::util::run_argv(&prog, &args, &envs, cwd.as_deref(), false);
+        }
+    }
+    if !exe.is_empty() {
+        return crate::util::run_argv(exe, files, &[], None, false);
+    }
+    false
+}
+
+/// Whether `file` is a `.desktop` launcher, AppImage, or executable that can be pinned to the bar.
+pub fn starts_something(file: &str) -> bool {
+    let p = Path::new(file);
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop") || e.eq_ignore_ascii_case("appimage")) {
+        return true;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+/// Turn a dragged `.desktop` or executable path into a `Shortcut`.
+pub fn shortcut(file: &str) -> Shortcut {
+    let p = Path::new(file);
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop")) {
+        if let Some((id, m)) = parse_desktop(p, false) {
+            let (prog, _) = clean_exec(&m.exec);
+            return Shortcut { id, program: prog, file: file.into() };
+        }
+    }
+    Shortcut { id: file.into(), program: file.into(), file: file.into() }
+}
+
+pub fn start_pins() -> Option<Vec<Shortcut>> {
+    let pins = taskbar_pins();
+    (!pins.is_empty()).then_some(pins)
+}
+
+/// Remove a file entry from `~/.local/share/recently-used.xbel` without touching the file itself.
+pub fn forget_recent(path: &str) {
+    let Some(h) = home_dir() else { return };
+    let xbel = h.join(".local/share/recently-used.xbel");
+    let Ok(xml) = std::fs::read_to_string(&xbel) else { return };
+    let encoded = path.replace(' ', "%20");
+    let needle1 = format!("href=\"file://{path}\"");
+    let needle2 = format!("href=\"file://{encoded}\"");
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml.as_str();
+    while let Some(start) = rest.find("<bookmark ") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end_rel) = after.find("</bookmark>") else {
+            out.push_str(after);
+            rest = "";
+            break;
+        };
+        let end = end_rel + "</bookmark>".len();
+        let block = &after[..end];
+        if !block.contains(&needle1) && !block.contains(&needle2) {
+            out.push_str(block);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    if out.len() != xml.len() {
+        let _ = std::fs::write(xbel, out);
+    }
 }
 
 pub fn taskbar_pins() -> Vec<Shortcut> {
@@ -967,7 +1165,7 @@ X-IconMatcher-Source=/home/user/.local/share/applications/example.desktop
             }
             let matched = match_window(wm, exe, title);
             assert_eq!(matched.as_deref(), Some(expected), "match_window({wm:?}, {exe:?}, {title:?})");
-            let px = icon(expected, 64);
+            let px = icon(expected, 64, false);
             assert!(px.is_some(), "expected real icon for {expected}");
         }
     }

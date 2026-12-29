@@ -11,6 +11,7 @@ pub mod icons;
 pub mod painter;
 pub mod parts;
 pub mod play;
+pub mod reading;
 pub mod scene;
 pub mod thumbs;
 

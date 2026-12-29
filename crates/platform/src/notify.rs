@@ -2,6 +2,7 @@
 //! Keeps GNOME Shell's own notification daemon untouched while feeding the pill and notification list.
 use crate::util::now;
 use crate::Post;
+use smooth_core::toast::{Click, Face};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
@@ -14,8 +15,22 @@ pub struct Note {
     pub title: String,
     pub body: String,
     pub at: i64,
-    pub face: Option<smooth_core::toast::Face>,
-    pub link: Option<String>,
+    pub face: Option<Face>,
+    pub click: Option<Click>,
+    pub source: Option<String>,
+    pub tray: Option<crate::tray::Icon>,
+    pub asks: bool,
+}
+
+impl Note {
+    /// Sender name combined with its origin website/source if known.
+    pub fn whole_sender(&self) -> String {
+        match &self.source {
+            Some(s) if !s.is_empty() && !self.app.is_empty() => format!("{} ({s})", self.app),
+            Some(s) if !s.is_empty() => s.clone(),
+            _ => self.app.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +44,14 @@ pub enum Cmd {
     Look,
     Remove(u32),
     Clear,
+    Stop,
+}
+
+pub fn clicked(_aumid: &str, click: &Click) -> bool {
+    match click {
+        Click::Open(url) => crate::util::open(url),
+        _ => false,
+    }
 }
 
 fn extract_quoted(line: &str) -> Option<String> {
@@ -54,6 +77,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 Cmd::Remove(id) => g.retain(|n| n.id != id),
                 Cmd::Clear => g.clear(),
                 Cmd::Look => {}
+                Cmd::Stop => break,
             }
             post_cmd(Event::All(g.clone(), vec![]));
         }
@@ -111,7 +135,19 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                         if !title.is_empty() || !body.is_empty() {
                             let id = next_id;
                             next_id += 1;
-                            let note = Note { id, app: app.clone(), aumid: app, title, body, at: now(), face: None, link: None };
+                            let note = Note {
+                                id,
+                                app: app.clone(),
+                                aumid: app,
+                                title,
+                                body,
+                                at: now(),
+                                face: None,
+                                click: None,
+                                source: None,
+                                tray: None,
+                                asks: false,
+                            };
                             let mut g = list.lock().unwrap();
                             g.insert(0, note);
                             g.truncate(40);

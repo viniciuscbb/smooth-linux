@@ -4,7 +4,7 @@ use crate::Post;
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
@@ -18,17 +18,21 @@ pub enum Key {
     Win,
     App(usize, bool),
     Quick,
+    System,
     Notifications,
     Sound,
     Tray,
     Search,
     Clips,
     Switch(bool),
+    SwitchApp(bool),
     SwitchDone,
     SwitchKey(u16),
     VolumeUp,
     VolumeDown,
     Mute,
+    Language,
+    Lock(bool, bool),
     Native(u16, bool),
 }
 
@@ -37,10 +41,15 @@ static SNIP: AtomicU64 = AtomicU64::new(0);
 pub static WIN: AtomicBool = AtomicBool::new(true);
 /// In games, keep bare Super opening Smooth even while other desktop chords are left alone.
 pub static WIN_ONLY: AtomicBool = AtomicBool::new(false);
+pub static THEIR_START: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
+pub static SAME_APP: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(true);
+pub static SEARCH: AtomicBool = AtomicBool::new(true);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
+pub static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+pub static LOCKS: AtomicBool = AtomicBool::new(false);
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 /// User-configured shortcut preferences (independent of temporary game-mode X11 grab suspension),
 /// so entering/exiting fullscreen games never spawns `gsettings` or forces GNOME Shell reloads.
@@ -48,6 +57,17 @@ pub static USER_WIN: AtomicBool = AtomicBool::new(true);
 pub static USER_CLIPS: AtomicBool = AtomicBool::new(true);
 pub static USER_NOTES: AtomicBool = AtomicBool::new(false);
 pub static USER_ALT_TAB: AtomicBool = AtomicBool::new(false);
+
+pub struct Right;
+impl Right {
+    pub fn earn() -> Right {
+        Right
+    }
+}
+
+pub fn pasting_by_hand() -> bool {
+    false
+}
 
 static WAKE_PIPE: OnceLock<(i32, i32)> = OnceLock::new();
 static GNOME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -412,6 +432,10 @@ pub fn start(post: Post<Key>) {
         let kc_b = find(b'b' as u32).unwrap_or(0);
         let kc_n = find(b'n' as u32).unwrap_or(0);
         let kc_s = find(b's' as u32).unwrap_or(0);
+        let kc_x = find(b'x' as u32).unwrap_or(0);
+        let kc_grave = find(b'`' as u32).or_else(|| find(0xfe50)).or_else(|| find(b'\'' as u32)).unwrap_or(49);
+        let kc_caps = find(0xffe5).unwrap_or(0);
+        let kc_num = find(0xff7f).unwrap_or(0);
         let kc_esc = find(0xff1b).unwrap_or(0);
         let kc_tab = find(0xff09).unwrap_or(0);
         let kc_super_l = find(0xffeb).unwrap_or(0);
@@ -438,7 +462,7 @@ pub fn start(post: Post<Key>) {
             }
         };
 
-        let apply_grabs = |win: bool, win_only: bool, clips: bool, notes: bool, alt_tab: bool, volume: bool| {
+        let apply_grabs = |win: bool, win_only: bool, clips: bool, search: bool, notes: bool, alt_tab: bool, same_app: bool, volume: bool| {
             let _ = conn.ungrab_key(xproto::Grab::ANY, root, ModMask::ANY);
             if clips {
                 grab_combo(kc_v, ModMask::M4);
@@ -449,7 +473,10 @@ pub fn start(post: Post<Key>) {
             if win {
                 grab_combo(kc_a, ModMask::M4);
                 grab_combo(kc_b, ModMask::M4);
-                grab_combo(kc_s, ModMask::M4);
+                grab_combo(kc_x, ModMask::M4);
+                if search {
+                    grab_combo(kc_s, ModMask::M4);
+                }
                 grab_combo(kc_v, ModMask::M4 | ModMask::CONTROL);
                 if notes {
                     grab_combo(kc_n, ModMask::M4);
@@ -462,6 +489,10 @@ pub fn start(post: Post<Key>) {
             if alt_tab {
                 grab_combo(kc_tab, ModMask::M1);
                 grab_combo(kc_tab, ModMask::M1 | ModMask::SHIFT);
+            }
+            if same_app {
+                grab_combo(kc_grave, ModMask::M1);
+                grab_combo(kc_grave, ModMask::M1 | ModMask::SHIFT);
             }
             if volume {
                 grab_combo(kc_vol_up, ModMask::default());
@@ -483,11 +514,13 @@ pub fn start(post: Post<Key>) {
             WIN.load(Relaxed),
             WIN_ONLY.load(Relaxed),
             CLIPS.load(Relaxed),
+            SEARCH.load(Relaxed),
             NOTES.load(Relaxed),
             ALT_TAB.load(Relaxed),
+            SAME_APP.load(Relaxed),
             VOLUME.load(Relaxed),
         );
-        apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3, cur_cfg.4, cur_cfg.5);
+        apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3, cur_cfg.4, cur_cfg.5, cur_cfg.6, cur_cfg.7);
 
         let (wake_r, _) = wake_pipe();
         let xfd = conn.stream().as_raw_fd();
@@ -526,13 +559,15 @@ pub fn start(post: Post<Key>) {
                 WIN.load(Relaxed),
                 WIN_ONLY.load(Relaxed),
                 CLIPS.load(Relaxed),
+                SEARCH.load(Relaxed),
                 NOTES.load(Relaxed),
                 ALT_TAB.load(Relaxed),
+                SAME_APP.load(Relaxed),
                 VOLUME.load(Relaxed),
             );
             if want_cfg != cur_cfg {
                 cur_cfg = want_cfg;
-                apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3, cur_cfg.4, cur_cfg.5);
+                apply_grabs(cur_cfg.0, cur_cfg.1, cur_cfg.2, cur_cfg.3, cur_cfg.4, cur_cfg.5, cur_cfg.6, cur_cfg.7);
             }
 
             while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -557,6 +592,13 @@ pub fn start(post: Post<Key>) {
                     }
                     x11rb::protocol::Event::XinputRawKeyRelease(e) => {
                         let kc = e.detail as u8;
+                        if LOCKS.load(Relaxed) && kc != 0 && (kc == kc_caps || kc == kc_num) {
+                            if let Ok(Ok(ptr)) = conn.query_pointer(root).map(|c| c.reply()) {
+                                let num = kc == kc_num;
+                                let on = if num { ptr.mask.contains(KeyButMask::MOD2) } else { ptr.mask.contains(KeyButMask::LOCK) };
+                                post(Key::Lock(num, on));
+                            }
+                        }
                         if let Some((armed_kc, at)) = super_armed {
                             if kc == armed_kc {
                                 super_armed = None;
@@ -641,6 +683,16 @@ pub fn start(post: Post<Key>) {
                                 kb_grabbed = true;
                             }
                             post(Key::Switch(shift_on));
+                        } else if alt_on && kc == kc_grave && SAME_APP.load(Relaxed) {
+                            SWITCHING.store(true, Relaxed);
+                            if conn
+                                .grab_keyboard(false, root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+                                .is_ok()
+                            {
+                                let _ = conn.flush();
+                                kb_grabbed = true;
+                            }
+                            post(Key::SwitchApp(shift_on));
                         } else if kc != 0 && kc == kc_vol_up && VOLUME.load(Relaxed) {
                             post(Key::VolumeUp);
                         } else if kc != 0 && kc == kc_vol_dn && VOLUME.load(Relaxed) {
@@ -655,11 +707,13 @@ pub fn start(post: Post<Key>) {
                             post(Key::Clips);
                         } else if super_on && kc == kc_a && WIN.load(Relaxed) {
                             post(Key::Quick);
+                        } else if super_on && kc == kc_x && WIN.load(Relaxed) {
+                            post(Key::System);
                         } else if super_on && kc == kc_n && WIN.load(Relaxed) && NOTES.load(Relaxed) {
                             post(Key::Notifications);
                         } else if super_on && kc == kc_b && WIN.load(Relaxed) {
                             post(Key::Tray);
-                        } else if super_on && !shift_on && kc == kc_s && WIN.load(Relaxed) {
+                        } else if super_on && !shift_on && kc == kc_s && WIN.load(Relaxed) && SEARCH.load(Relaxed) {
                             post(Key::Search);
                         } else if super_on && WIN.load(Relaxed) {
                             if let Some(idx) = digit_codes.iter().position(|&c| c != 0 && c == kc) {

@@ -1,9 +1,9 @@
 //! Small animated parts drawn on top of painted content: hover frames, music wave, marquee,
 //! blinking caret, scroll edge fades, and dock pointer lens magnification.
 use crate::gfx::{Gfx, Layer};
-use crate::glass::{fade, go};
+use crate::glass::{fade, go, go_at};
 use crate::painter::TextStyle;
-use crate::scene::{KeyframeAnim, LensState, NodeContent, Prop, Visual};
+use crate::scene::{ClipMode, KeyframeAnim, LensState, NodeContent, Prop, Visual};
 use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
@@ -25,11 +25,16 @@ pub fn glide(v: &Visual, x: f32, y: f32, on: Option<Spring>) -> crate::Result<()
     }
 }
 
+/// Let a visual go on up or down as fast as it was pushed, in pixels per second.
+pub fn push(v: &Visual, y: f32, speed: f32, s: Spring) -> crate::Result<()> {
+    go_at(v, Prop::OffsetY, None, y, Some(s), Duration::ZERO, Some(speed))
+}
+
 /// A rounded outline or highlight that glides smoothly from control to control.
 pub struct Frame {
     pub visual: Visual,
     line: f32,
-    at: Cell<Option<Rect>>,
+    at: Cell<Option<(Rect, Option<Instant>)>>,
 }
 
 impl Frame {
@@ -55,20 +60,29 @@ impl Frame {
         Ok(())
     }
     pub fn at(&self) -> Option<Rect> {
-        self.at.get()
+        self.at.get().filter(|a| a.1.is_none()).map(|a| a.0)
+    }
+    pub fn seen(&self) -> Option<Rect> {
+        self.at.get().filter(|a| a.1.is_none_or(|end| Instant::now() < end)).map(|a| a.0)
     }
     pub fn go(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> crate::Result<()> {
-        let first = self.at.get().is_none();
-        self.at.set(Some(r));
+        let (was, shown) = (self.seen(), self.at().is_some());
+        self.at.set(Some((r, None)));
+        if !shown {
+            fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
+        }
+        if was == Some(r) {
+            return Ok(());
+        }
         let now = Instant::now();
-        let sp = if first { None } else { on };
+        let sp = if was.is_none() { None } else { on };
         self.visual.spring_to(Prop::OffsetX, r.x, sp, now);
         self.visual.spring_to(Prop::OffsetY, r.y, sp, now);
         self.visual.spring_to(Prop::Width, r.w, sp, now);
         self.visual.spring_to(Prop::Height, r.h, sp, now);
         self.visual.spring_to(Prop::Radius, radius, sp, now);
         self.visual.set_center(r.w * 0.5, r.h * 0.5);
-        fade(&self.visual, None, 1.0, time, Duration::ZERO)
+        Ok(())
     }
     pub fn squeeze(&self, by: f32, on: Option<Spring>) -> crate::Result<()> {
         let r = self.at().unwrap_or_default();
@@ -79,8 +93,16 @@ impl Frame {
         Ok(())
     }
     pub fn hide(&self, time: Duration) -> crate::Result<()> {
-        self.at.set(None);
-        fade(&self.visual, None, 0.0, time, Duration::ZERO)
+        self.hide_after(time, Duration::ZERO)
+    }
+    pub fn hide_after(&self, time: Duration, wait: Duration) -> crate::Result<()> {
+        let Some((r, end)) = self.at.get() else { return Ok(()) };
+        let gone = Instant::now() + wait + time;
+        if end.is_some_and(|t| t <= gone) {
+            return Ok(());
+        }
+        self.at.set(Some((r, Some(gone))));
+        fade(&self.visual, None, 0.0, time, wait)
     }
 }
 
@@ -133,34 +155,82 @@ pub struct Marquee {
 }
 
 impl Marquee {
-    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, text: &str, style: TextStyle) -> crate::Result<Marquee> {
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, text: &str, style: TextStyle, rtl: bool) -> crate::Result<Marquee> {
         let layer = gfx.layer()?;
         let tw = gfx.shared.measure(text, style.size, style.weight, None).0 + 8.0;
         let w = tw.max(r.w / scale);
         layer.paint(w, r.h / scale, scale, |p| {
+            p.mirror(rtl);
             p.text(text, rect(0.0, 0.0, w, r.h / scale), style);
         })?;
         let visual = Visual::new();
         visual.set_offset(r.x, r.y);
         visual.set_size(r.w, r.h);
-        visual.set_clip(crate::scene::ClipMode::Inset);
+        visual.set_clip(ClipMode::Inset);
         visual.add_top(&layer.visual);
         let overflow = w * scale - r.w;
         if overflow > 6.0 {
             let now = Instant::now();
             let dur = Duration::from_secs_f32((overflow / 28.0).clamp(3.0, 12.0));
+            let (from, to) = if rtl { (-overflow, 0.0) } else { (0.0, -overflow) };
             layer.visual.animate_kf(KeyframeAnim {
                 prop: Prop::OffsetX,
                 start: now,
                 delay: Duration::from_secs(1),
                 duration: dur,
-                keys: vec![(0.0, 0.0), (0.85, -overflow), (1.0, -overflow)],
+                keys: vec![(0.0, from), (0.85, to), (1.0, to)],
                 ease_out: false,
                 repeat: true,
                 auto_reverse: true,
             });
         }
         Ok(Marquee { visual, _layer: layer })
+    }
+}
+
+/// One line of text that gives way to the next: the old one rises and fades while the new one comes up into its place.
+pub struct Verse {
+    pub visual: Visual,
+    size: (f32, f32),
+    line: Option<Layer>,
+    gone: Option<Layer>,
+}
+impl Verse {
+    pub fn new(_gfx: &Gfx, r: Rect) -> crate::Result<Verse> {
+        let visual = Visual::new();
+        visual.set_size(r.w, r.h);
+        visual.set_offset(r.x, r.y);
+        visual.set_clip(ClipMode::Inset);
+        Ok(Verse { visual, size: (r.w, r.h), line: None, gone: None })
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(&mut self, gfx: &Rc<Gfx>, scale: f32, text: &str, style: TextStyle, rtl: bool, on: Option<Spring>, time: Duration) -> crate::Result<()> {
+        let new = gfx.layer()?;
+        new.paint(self.size.0 / scale, self.size.1 / scale, scale, |p| {
+            p.mirror(rtl);
+            p.text(text, p.area(), style);
+        })?;
+        if let Some(old) = self.gone.take() {
+            self.visual.remove(&old.visual);
+        }
+        let far = (self.size.1 * 0.7).round();
+        let moves = on.filter(|_| self.line.is_some());
+        if let Some(old) = self.line.take() {
+            if moves.is_some() {
+                go(&old.visual, Prop::OffsetY, None, -far, moves, Duration::ZERO)?;
+                fade(&old.visual, None, 0.0, time, Duration::ZERO)?;
+                self.gone = Some(old);
+            } else {
+                self.visual.remove(&old.visual);
+            }
+        }
+        self.visual.add_top(&new.visual);
+        if moves.is_some() {
+            go(&new.visual, Prop::OffsetY, Some(far), 0.0, moves, Duration::ZERO)?;
+            fade(&new.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+        }
+        self.line = Some(new);
+        Ok(())
     }
 }
 
@@ -206,8 +276,8 @@ impl Lens {
     pub fn new(_gfx: &Gfx) -> crate::Result<Lens> {
         Ok(Lens { state: Rc::new(RefCell::new(LensState::default())) })
     }
-    pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> crate::Result<()> {
-        v.0.borrow_mut().lens = Some((self.state.clone(), reach, max));
+    pub fn attach(&self, v: &Visual, reach: f32, max: f32, down: bool) -> crate::Result<()> {
+        v.0.borrow_mut().lens = Some((self.state.clone(), reach, max, down));
         Ok(())
     }
     pub fn follow(&self, x: f32) -> crate::Result<()> {

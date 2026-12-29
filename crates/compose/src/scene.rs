@@ -96,7 +96,8 @@ pub enum NodeContent {
         shadow_reach: f32,
         tint_top: Color,
         tint_bot: Color,
-        rim: Color,
+        rim: (Color, Color),
+        rim_width: f32,
         over_blur: bool,
         blur_sigma: f32,
         solid: bool,
@@ -127,7 +128,9 @@ struct GlassCacheKey {
     wall_id: u64,
     tint_top: [u8; 4],
     tint_bot: [u8; 4],
-    rim: [u8; 4],
+    rim_top: [u8; 4],
+    rim_bot: [u8; 4],
+    rim_w10: u8,
     shadow_a: u8,
     shadow_r: u16,
 }
@@ -142,7 +145,9 @@ impl GlassCacheKey {
             && self.wall_id == other.wall_id
             && self.tint_top == other.tint_top
             && self.tint_bot == other.tint_bot
-            && self.rim == other.rim
+            && self.rim_top == other.rim_top
+            && self.rim_bot == other.rim_bot
+            && self.rim_w10 == other.rim_w10
             && self.shadow_a == other.shadow_a
             && self.shadow_r == other.shadow_r
     }
@@ -183,6 +188,7 @@ pub struct DelayedSpring {
     pub prop: Prop,
     pub to: f32,
     pub spring: Spring,
+    pub speed: Option<f32>,
     pub start_at: Instant,
 }
 
@@ -209,8 +215,8 @@ pub struct Node {
     pub fade_bottom: f32,
     /// Monotonic version bumped whenever a backing `Layer` pixmap is repainted (used by the GPU texture cache).
     pub(crate) layer_ver: std::cell::Cell<u64>,
-    /// Optional lens magnification binding: `(lens_state, reach, max_scale)`.
-    pub lens: Option<(Rc<RefCell<LensState>>, f32, f32)>,
+    /// Optional lens magnification binding: `(lens_state, reach, max_scale, vertical)`.
+    pub lens: Option<(Rc<RefCell<LensState>>, f32, f32, bool)>,
     shadow_cache: RefCell<Option<ShadowCache>>,
     glass_cache: RefCell<Option<GlassCache>>,
 }
@@ -324,6 +330,15 @@ impl Visual {
         n.children.retain(|c| !Rc::ptr_eq(&c.0, &child.0));
         n.children.insert(0, child.clone());
     }
+    pub fn add_above(&self, child: &Visual, sibling: &Visual) {
+        let mut n = self.0.borrow_mut();
+        n.children.retain(|c| !Rc::ptr_eq(&c.0, &child.0));
+        if let Some(pos) = n.children.iter().position(|c| Rc::ptr_eq(&c.0, &sibling.0)) {
+            n.children.insert(pos + 1, child.clone());
+        } else {
+            n.children.push(child.clone());
+        }
+    }
     pub fn remove(&self, child: &Visual) {
         self.0.borrow_mut().children.retain(|c| !Rc::ptr_eq(&c.0, &child.0));
     }
@@ -331,6 +346,9 @@ impl Visual {
         self.spring_after(prop, None, target, spring, Duration::ZERO, now);
     }
     pub fn spring_after(&self, prop: Prop, from: Option<f32>, target: f32, spring: Option<Spring>, delay: Duration, now: Instant) {
+        self.spring_after_at(prop, from, target, spring, delay, None, now);
+    }
+    pub fn spring_after_at(&self, prop: Prop, from: Option<f32>, target: f32, spring: Option<Spring>, delay: Duration, speed: Option<f32>, now: Instant) {
         let mut n = self.0.borrow_mut();
         let current = n.kf.iter().position(|k| k.prop == prop).map(|i| n.kf.swap_remove(i).sample(now).0);
         n.delayed.retain(|d| d.prop != prop);
@@ -339,11 +357,14 @@ impl Visual {
         }
         match (spring, delay.is_zero()) {
             (Some(sp), false) => {
-                n.delayed.push(DelayedSpring { prop, to: target, spring: sp, start_at: now + delay });
+                n.delayed.push(DelayedSpring { prop, to: target, spring: sp, speed, start_at: now + delay });
             }
-            (sp, _) => {
-                prop_mut(&mut n, prop).go(now, target, sp);
-            }
+            (sp, _) => match speed {
+                Some(v) => prop_mut(&mut n, prop).go_with_velocity(now, target, v, sp),
+                None => {
+                    prop_mut(&mut n, prop).go(now, target, sp);
+                }
+            },
         }
     }
     pub fn animate_kf(&self, anim: KeyframeAnim) {
@@ -433,7 +454,7 @@ pub fn has_active(root: &Visual, now: Instant) -> bool {
             return true;
         }
     }
-    if let Some((ls, _, _)) = &n.lens {
+    if let Some((ls, _, _, _)) = &n.lens {
         let s = ls.borrow();
         if !s.x.settled(now) || !s.strength.settled(now) {
             return true;
@@ -456,7 +477,12 @@ pub fn tick_tree(root: &Visual, now: Instant) {
             }
         });
         for d in due {
-            prop_mut(&mut n, d.prop).go(d.start_at, d.to, Some(d.spring));
+            match d.speed {
+                Some(v) => prop_mut(&mut n, d.prop).go_with_velocity(d.start_at, d.to, v, Some(d.spring)),
+                None => {
+                    prop_mut(&mut n, d.prop).go(d.start_at, d.to, Some(d.spring));
+                }
+            }
         }
     }
     let finished: Vec<(Prop, f32)> = n
@@ -772,17 +798,22 @@ pub(crate) fn node_transform(n: &Node, now: Instant, parent_tf: Transform, paren
 
     let (cx, cy) = n.center.unwrap_or((n.anchor.0 * w, n.anchor.1 * h));
     // Make room on either side of the pointer and lift each icon away from its resting edge.
-    if let Some((ls, reach, max_k)) = &n.lens {
+    if let Some((ls, reach, max_k, down)) = &n.lens {
         let s = ls.borrow();
         let strength = s.strength.value(now);
         if strength > 0.005 {
-            let dx = x + w * 0.5 - s.x.value(now);
-            if dx.abs() < *reach {
-                let u = 1.0 - dx.abs() / *reach;
+            let delta = if *down { y + h * 0.5 - s.x.value(now) } else { x + w * 0.5 - s.x.value(now) };
+            if delta.abs() < *reach {
+                let u = 1.0 - delta.abs() / *reach;
                 let curve = u * u * (3.0 - 2.0 * u);
                 let growth = (*max_k - 1.0) * curve * strength;
-                x += dx * growth * 0.5;
-                y += (h * 0.5 - cy) * growth * 0.5;
+                if *down {
+                    y += delta * growth * 0.5;
+                    x += (w * 0.5 - cx) * growth * 0.5;
+                } else {
+                    x += delta * growth * 0.5;
+                    y += (h * 0.5 - cy) * growth * 0.5;
+                }
                 sx *= 1.0 + growth;
                 sy *= 1.0 + growth;
             }
@@ -1666,7 +1697,7 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                 blit_pixmap_fast(target, pm.as_ref().as_ref(), ltf, op);
             }
         }
-        NodeContent::Glass { shadow_alpha, shadow_reach, tint_top, tint_bot, rim, over_blur, blur_sigma, solid, radius: rr } => {
+        NodeContent::Glass { shadow_alpha, shadow_reach, tint_top, tint_bot, rim, rim_width, over_blur, blur_sigma, solid, radius: rr } => {
             let rad = if radius > 0.0 { radius } else { *rr };
             if w > 1.0 && h > 1.0 {
                 if !*over_blur {
@@ -1687,7 +1718,9 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                         wall_id: if sample_wall { ctx.wall_id } else { 0 },
                         tint_top: q_col(*tint_top),
                         tint_bot: q_col(*tint_bot),
-                        rim: q_col(*rim),
+                        rim_top: q_col(rim.0),
+                        rim_bot: q_col(rim.1),
+                        rim_w10: (*rim_width * 10.0).round().clamp(0.0, 255.0) as u8,
                         shadow_a: (shadow_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
                         shadow_r: shadow_reach.max(0.0).round() as u16,
                     };
@@ -1775,12 +1808,14 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                             paint.anti_alias = true;
                             target.fill_path(&path, &paint, FillRule::Winding, tf, None);
                         }
-                        if rim.a > 0.005 {
-                            if let Some(rp) = icons::rounded_rect(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
+                        if rim.0.a > 0.005 || rim.1.a > 0.005 {
+                            let rw = (*rim_width).max(1.0);
+                            let ins = rw * 0.5;
+                            if let Some(rp) = icons::rounded_rect(ins, ins, (w - rw).max(0.0), (h - rw).max(0.0), (rad - ins).max(0.0)) {
                                 let mut rpaint = Paint::default();
-                                rpaint.set_color(sk_col(rim.alpha(rim.a * op)));
+                                rpaint.set_color(sk_col(rim.0.alpha(rim.0.a * op)));
                                 rpaint.anti_alias = true;
-                                target.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, tf, None);
+                                target.stroke_path(&rp, &rpaint, &Stroke { width: rw, ..Default::default() }, tf, None);
                             }
                         }
                     } else {
@@ -1828,15 +1863,16 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                                     }
                                     return_scratch_buf(wbuf);
                                 }
-                                // 5) 1px crisp rim border with subtle brighter top edge
-                                if rim.a > 0.005 {
+                                // 5) Crisp rim border gradient (top rim.0 -> bottom rim.1)
+                                if rim.0.a > 0.005 || rim.1.a > 0.005 {
                                     let body_tf = Transform::from_translate(pf, pf);
-                                    if let Some(rp) = icons::rounded_rect(0.5, 0.5, (pw as f32 - 1.0).max(0.0), (ph as f32 - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
+                                    let rw = (*rim_width).max(1.0);
+                                    let ins = rw * 0.5;
+                                    if let Some(rp) = icons::rounded_rect(ins, ins, (pw as f32 - rw).max(0.0), (ph as f32 - rw).max(0.0), (rad - ins).max(0.0)) {
                                         let mut rpaint = Paint::default();
                                         let rim_stops = vec![
-                                            GradientStop::new(0.0, sk_col(rim.alpha((rim.a * 1.45).min(0.65)))),
-                                            GradientStop::new(0.35, sk_col(*rim)),
-                                            GradientStop::new(1.0, sk_col(rim.alpha(rim.a * 0.8))),
+                                            GradientStop::new(0.0, sk_col(rim.0)),
+                                            GradientStop::new(1.0, sk_col(rim.1)),
                                         ];
                                         if let Some(shader) = tiny_skia::LinearGradient::new(
                                             Point::from_xy(0.0, 0.0),
@@ -1847,10 +1883,10 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                                         ) {
                                             rpaint.shader = shader;
                                         } else {
-                                            rpaint.set_color(sk_col(*rim));
+                                            rpaint.set_color(sk_col(rim.0));
                                         }
                                         rpaint.anti_alias = true;
-                                        cpm.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, body_tf, None);
+                                        cpm.stroke_path(&rp, &rpaint, &Stroke { width: rw, ..Default::default() }, body_tf, None);
                                     }
                                 }
                                 *cache_slot = Some(GlassCache { key, pad, pm: cpm });
@@ -1986,12 +2022,14 @@ fn render_node(v: &Visual, target: &mut PixmapMut<'_>, bg_wall: Option<&Pixmap>,
                                 target.fill_path(&path, &sp, FillRule::Winding, tf, None);
                             }
                         }
-                        if rim.a > 0.005 {
-                            if let Some(rp) = icons::rounded_rect(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0), (rad - 0.5).max(0.0)) {
+                        if rim.0.a > 0.005 || rim.1.a > 0.005 {
+                            let rw = (*rim_width).max(1.0);
+                            let ins = rw * 0.5;
+                            if let Some(rp) = icons::rounded_rect(ins, ins, (w - rw).max(0.0), (h - rw).max(0.0), (rad - ins).max(0.0)) {
                                 let mut rpaint = Paint::default();
-                                rpaint.set_color(sk_col(rim.alpha(rim.a * op)));
+                                rpaint.set_color(sk_col(rim.0.alpha(rim.0.a * op)));
                                 rpaint.anti_alias = true;
-                                target.stroke_path(&rp, &rpaint, &Stroke { width: 1.0, ..Default::default() }, tf, None);
+                                target.stroke_path(&rp, &rpaint, &Stroke { width: rw, ..Default::default() }, tf, None);
                             }
                         }
                     }
@@ -2112,7 +2150,7 @@ mod tests {
         lens.strength(1.0, Duration::ZERO).unwrap();
         let icon = Visual::new();
         icon.set_size(32.0, 32.0);
-        lens.attach(&icon, 92.0, 1.4).unwrap();
+        lens.attach(&icon, 92.0, 1.4, false).unwrap();
         for (dx, edge) in [(-40.0, 0.0), (40.0, 32.0)] {
             icon.set_offset(84.0 + dx, 0.0);
             icon.set_center(16.0, edge);
@@ -2167,7 +2205,7 @@ mod tests {
     fn clipped_glass_content_is_visible() {
         let gfx = Gfx::new().expect("gfx");
         let pal = Palette::new(true, smooth_shapes::color::rgb(0x3584e4), 1.0);
-        let style = GlassStyle::new(&gfx, Backdrop::Wallpaper, 1.0, 1.0).expect("style");
+        let style = GlassStyle::new(&gfx, Backdrop::Wallpaper, 1.0, (1.0, 1.0), (0.0, 1.0)).expect("style");
         let root = Visual::new();
         let glass = Glass::new(&gfx, (1920.0, 1080.0)).expect("glass");
         glass.style(&style, &pal).expect("apply style");
@@ -2224,7 +2262,7 @@ mod tests {
     fn dirty_region_perf_is_fast() {
         let gfx = Gfx::new().expect("gfx");
         let pal = Palette::new(true, smooth_shapes::color::rgb(0x3584e4), 1.0);
-        let style = GlassStyle::new(&gfx, Backdrop::Wallpaper, 1.0, 1.0).expect("style");
+        let style = GlassStyle::new(&gfx, Backdrop::Wallpaper, 1.0, (1.0, 1.0), (0.0, 1.0)).expect("style");
         let root = Visual::new();
         let mut x = 360.0f32;
         for i in 0..8 {
@@ -2303,7 +2341,7 @@ mod tests {
     fn hover_lift_keeps_soft_blurred_shadow_without_hard_border() {
         let gfx = Gfx::new().expect("gfx");
         let pal = Palette::new(false, smooth_shapes::color::rgb(0x3584e4), 0.5);
-        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.0, 0.55).expect("style");
+        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.0, (0.55, 1.0), (0.0, 1.0)).expect("style");
         let root = Visual::new();
         let pill = Glass::new(&gfx, (1920.0, 1080.0)).expect("pill");
         pill.style(&style, &pal).expect("style");
@@ -2312,7 +2350,7 @@ mod tests {
         root.add_top(&pill.root);
 
         let wall = Bitmap::new(64, 64, vec![240u8; 64 * 64 * 4]);
-        pill.lift(-3.0, Some(Spring::new(28.0, 0.85))).expect("lift");
+        pill.lift((0.0, -3.0), Some(Spring::new(28.0, 0.85))).expect("lift");
         let t_mid = Instant::now() + Duration::from_millis(25);
         let region = (370, 970, 220, 108);
         let bgra = composite_region_bgra(&root, 1920, 1080, region, Some(&wall), &[], t_mid);
@@ -2330,7 +2368,7 @@ mod tests {
     fn pop_in_backdrop_stays_screen_locked_without_jumping() {
         let gfx = Gfx::new().expect("gfx");
         let pal = Palette::new(false, smooth_shapes::color::rgb(0x3584e4), 0.5);
-        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.0, 1.0).expect("style");
+        let style = GlassStyle::new(&gfx, Backdrop::Live, 1.0, (1.0, 1.0), (0.0, 1.0)).expect("style");
         let root = Visual::new();
         let panel = Glass::new(&gfx, (1920.0, 1080.0)).expect("panel");
         panel.style(&style, &pal).expect("style");
@@ -2410,7 +2448,7 @@ mod tests {
     fn animated_dock_and_panel_perf_is_fast() {
         let gfx = Gfx::new().expect("gfx");
         let pal = Palette::new(true, smooth_shapes::color::rgb(0x3584e4), 1.0);
-        let style = GlassStyle::new(&gfx, Backdrop::Wallpaper, 1.0, 1.0).expect("style");
+        let style = GlassStyle::new(&gfx, Backdrop::Wallpaper, 1.0, (1.0, 1.0), (0.0, 1.0)).expect("style");
         let mut wall_px = vec![0u8; 480 * 270 * 4];
         for px in wall_px.chunks_exact_mut(4) {
             px.copy_from_slice(&[90, 60, 40, 255]);

@@ -32,6 +32,10 @@ pub fn detach(pid: u32) {
         .spawn();
 }
 
+pub fn give_back() {
+    smooth_platform::taskbar::restore();
+}
+
 pub fn watch(pid: u32) {
     if pid == 0 {
         return;

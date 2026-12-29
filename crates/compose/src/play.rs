@@ -1,7 +1,7 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click, screenshots flying into the pill.
 use crate::gfx::Gfx;
-use crate::glass::{fade, go, scale, Glass};
+use crate::glass::{fade, fade_late, go, go_at, scale, Glass};
 use crate::painter::Bitmap;
 use crate::scene::{KeyframeAnim, NodeContent, Prop, Visual};
 use smooth_motion::Spring;
@@ -53,40 +53,42 @@ impl Carrier {
         scale(&self.visual, start(from.scale), 1.0, on, after)?;
         fade(&self.visual, start(0.0), 1.0, time, after)
     }
-    pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration) -> crate::Result<()> {
+    pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration, run_up: Option<f32>) -> crate::Result<()> {
         self.gone.set(Some(Instant::now() + after + time));
-        go(&self.visual, Prop::OffsetX, None, to.x, on, after)?;
-        go(&self.visual, Prop::OffsetY, None, to.y, on, after)?;
+        let back = |way: f32| run_up.map(|r| -way * r);
+        go_at(&self.visual, Prop::OffsetX, None, to.x, on, after, back(to.x))?;
+        go_at(&self.visual, Prop::OffsetY, None, to.y, on, after, back(to.y))?;
         scale(&self.visual, None, to.scale, on, after)?;
-        // Let the glass start moving before it dissolves over the edge.
-        let hold = time / 4;
-        fade(&self.visual, None, 0.0, time - hold, after + hold)
+        fade_late(&self.visual, 0.0, time, after)
     }
 }
 
-/// Quick vertical hop on app launch.
-pub fn hop(v: &Visual, up: f32, time: Duration) -> crate::Result<()> {
+/// Quick ballistic hop in one of the four directions (`to`: e.g. `(0.0, -up)` or `(out, 0.0)`).
+pub fn hop(v: &Visual, to: (f32, f32), time: Duration) -> crate::Result<()> {
     if time.is_zero() {
         return Ok(());
     }
     let now = Instant::now();
-    let start = v.get_val(Prop::OffsetY, now);
-    // Two ballistic arcs. A rebound lasting a third as long reaches a ninth of the height.
+    let (prop, peak) = if to.0 != 0.0 { (Prop::OffsetX, to.0) } else { (Prop::OffsetY, to.1) };
+    let start = v.get_val(prop, now);
+    // Two ballistic arcs. A rebound lasting a third as long reaches a ninth of the peak.
     let keys = (0..=16)
         .map(|i| {
-            let (u, height, from) = if i <= 12 { (i as f32 / 12.0, up, start) } else { ((i - 12) as f32 / 4.0, up / 9.0, 0.0) };
-            let y = from * (1.0 - 2.0 * u).max(0.0).powi(2) - 4.0 * height * u * (1.0 - u);
-            (i as f32 / 16.0, y)
+            let (u, height, from) = if i <= 12 { (i as f32 / 12.0, peak, start) } else { ((i - 12) as f32 / 4.0, peak / 9.0, 0.0) };
+            let pos = from * (1.0 - 2.0 * u).max(0.0).powi(2) + 4.0 * height * u * (1.0 - u);
+            (i as f32 / 16.0, pos)
         })
         .collect();
-    v.animate_kf(KeyframeAnim { prop: Prop::OffsetY, start: now, delay: Duration::ZERO, duration: time, keys, ease_out: false, repeat: false, auto_reverse: false });
+    v.animate_kf(KeyframeAnim { prop, start: now, delay: Duration::ZERO, duration: time, keys, ease_out: false, repeat: false, auto_reverse: false });
     Ok(())
 }
 
-/// Subtle dip downward on press, springing cleanly back to rest.
-pub fn dip(v: &Visual, down: f32, on: Option<Spring>) -> crate::Result<()> {
-    go(v, Prop::OffsetY, None, down, on, Duration::ZERO)?;
-    go(v, Prop::OffsetY, None, 0.0, on, on.map_or(Duration::ZERO, |s| s.period() * 2))
+/// Subtle dip in one of the four directions, springing cleanly back to rest.
+pub fn dip(v: &Visual, to: (f32, f32), on: Option<Spring>) -> crate::Result<()> {
+    let Some(s) = on else { return Ok(()) };
+    let (prop, down) = if to.0 != 0.0 { (Prop::OffsetX, to.0) } else { (Prop::OffsetY, to.1) };
+    go_at(v, prop, None, 0.0, Some(s), Duration::ZERO, Some(down * s.omega * 1.7))?;
+    scale(v, None, 1.0, Some(s), Duration::ZERO)
 }
 
 /// A dragged preview or card that follows the pointer with velocity tilt.
@@ -185,6 +187,10 @@ impl Touch {
         visual.set_opacity(0.0);
         Ok(Touch { visual, size })
     }
+    pub fn tint(&self, col: Color) -> crate::Result<()> {
+        self.visual.0.borrow_mut().content = NodeContent::Radial(col);
+        Ok(())
+    }
     pub fn at(&self, x: f32, y: f32, time: Duration) -> crate::Result<()> {
         if time.is_zero() {
             return Ok(());
@@ -217,7 +223,7 @@ mod tests {
         let time = Duration::from_millis(360);
         for up in [15.0, -15.0] {
             v.set_offset(0.0, -up * 0.5);
-            hop(&v, up, time).unwrap();
+            hop(&v, (0.0, -up), time).unwrap();
             let start = v.0.borrow().kf[0].start;
             let y = |t| v.get_val(Prop::OffsetY, start + time.mul_f32(t));
             assert_eq!(y(0.0), -up * 0.5);
@@ -234,7 +240,7 @@ mod tests {
     fn dip_springs_back_to_zero() {
         let v = Visual::new();
         let sp = Spring::new(28.0, 0.72);
-        dip(&v, 7.0, Some(sp)).expect("dip");
+        dip(&v, (0.0, 7.0), Some(sp)).expect("dip");
         let t_later = Instant::now() + Duration::from_secs(2);
         scene::tick_tree(&v, t_later);
         let y = v.0.borrow().y.value(t_later);

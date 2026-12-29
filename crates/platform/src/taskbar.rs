@@ -297,6 +297,53 @@ pub fn explorer_bars() -> Vec<isize> {
     vec![]
 }
 
+pub fn main_bar() -> isize {
+    0
+}
+
+pub fn close_start() {}
+
+pub fn open_start() {
+    let _ = crate::desks::task_view();
+}
+
+pub fn calm(_time: Duration) -> bool {
+    true
+}
+
+pub fn strip_rect(m: &Monitor, edge: smooth_core::config::Edge, deep: i32) -> (i32, i32, i32, i32) {
+    use smooth_core::config::Edge;
+    let d = deep.max(1);
+    match edge {
+        Edge::Bottom => (m.x, m.y + m.h - d, m.x + m.w, m.y + m.h),
+        Edge::Top => (m.x, m.y, m.x + m.w, m.y + d),
+        Edge::Left => (m.x, m.y, m.x + d, m.y + m.h),
+        Edge::Right => (m.x + m.w - d, m.y, m.x + m.w, m.y + m.h),
+    }
+}
+
+pub fn strip_uncovered(work: (i32, i32, i32, i32), m: &Monitor, edge: smooth_core::config::Edge, deep: i32) -> bool {
+    use smooth_core::config::Edge;
+    let d = deep.max(0);
+    match edge {
+        Edge::Bottom => work.3 > m.y + m.h - d + 4,
+        Edge::Top => work.1 < m.y + d - 4,
+        Edge::Left => work.0 < m.x + d - 4,
+        Edge::Right => work.2 > m.x + m.w - d + 4,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Rooms;
+
+impl Rooms {
+    pub fn now() -> Rooms {
+        Rooms
+    }
+    pub fn follow(&mut self) {}
+    pub fn follow_soon(self) {}
+}
+
 pub fn hidden() -> bool {
     note().exists()
 }
@@ -477,14 +524,6 @@ pub fn work_area(monitor: isize) -> Option<(i32, i32, i32, i32)> {
     Some((l, t, r.max(l), b.max(t)))
 }
 
-/// Whether the monitor's work area still reaches into the strip reserved for the bar.
-pub fn strip_uncovered(work: (i32, i32, i32, i32), m: &Monitor, top: bool, height: i32) -> bool {
-    if height <= 0 {
-        return false;
-    }
-    if top { work.1 < m.y + height } else { work.3 > m.y + m.h - height }
-}
-
 fn intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
     conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)
 }
@@ -585,12 +624,13 @@ impl Strip {
         Strip { conn: Some(conn), screen_num, strut_win: wid, colormap, mapped: Cell::new(false) }
     }
 
-    pub fn set(&self, m: &Monitor, top: bool, height: i32) {
+    pub fn set(&self, m: &Monitor, edge: smooth_core::config::Edge, deep: i32) {
+        use smooth_core::config::Edge;
         let Some(conn) = self.conn.as_ref() else { return };
         if self.strut_win == 0 {
             return;
         }
-        if height <= 0 {
+        if deep <= 0 {
             if let Some(a) = intern(conn, b"_NET_WM_STRUT_PARTIAL") {
                 let _ = conn.delete_property(self.strut_win, a);
             }
@@ -603,12 +643,17 @@ impl Strip {
             let _ = conn.flush();
             return;
         }
-        let h = height.max(1) as u32;
-        let w = m.w.max(1) as u32;
-        let x = m.x;
-        let y = if top { m.y } else { m.y + m.h - h as i32 };
-        let screen_h = conn.setup().roots[self.screen_num].height_in_pixels as i32;
-        let (vals12, vals4) = compute_strut(m, screen_h, top, h);
+        let d = deep.max(1) as u32;
+        let (x, y, w, h) = match edge {
+            Edge::Bottom => (m.x, m.y + m.h - d as i32, m.w.max(1) as u32, d),
+            Edge::Top => (m.x, m.y, m.w.max(1) as u32, d),
+            Edge::Left => (m.x, m.y, d, m.h.max(1) as u32),
+            Edge::Right => (m.x + m.w - d as i32, m.y, d, m.h.max(1) as u32),
+        };
+        let root_setup = &conn.setup().roots[self.screen_num];
+        let screen_w = root_setup.width_in_pixels as i32;
+        let screen_h = root_setup.height_in_pixels as i32;
+        let (vals12, vals4) = compute_strut(m, screen_w, screen_h, edge, d);
 
         // ICCCM WM_NORMAL_HINTS (USPosition | PPosition | PSize) so Mutter places the dock at exact (x, y).
         let hints: [u32; 18] = [1 | 4 | 8, x as u32, y as u32, w, h, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -636,21 +681,30 @@ impl Strip {
     }
 }
 
-pub(crate) fn compute_strut(m: &Monitor, screen_h: i32, top: bool, h: u32) -> ([u32; 12], [u32; 4]) {
+pub(crate) fn compute_strut(m: &Monitor, screen_w: i32, screen_h: i32, edge: smooth_core::config::Edge, d: u32) -> ([u32; 12], [u32; 4]) {
+    use smooth_core::config::Edge;
     let start_x = m.x.max(0) as u32;
     let end_x = (m.x + m.w - 1).max(0) as u32;
-    let (top_h, bot_h) = if top {
-        ((m.y.max(0) as u32) + h, 0)
-    } else {
-        (0, ((screen_h - (m.y + m.h)).max(0) as u32) + h)
-    };
-    let vals12 = if top {
-        [0, 0, top_h, 0, 0, 0, 0, 0, start_x, end_x, 0, 0]
-    } else {
-        [0, 0, 0, bot_h, 0, 0, 0, 0, 0, 0, start_x, end_x]
-    };
-    let vals4 = [0, 0, top_h, bot_h];
-    (vals12, vals4)
+    let start_y = m.y.max(0) as u32;
+    let end_y = (m.y + m.h - 1).max(0) as u32;
+    match edge {
+        Edge::Top => {
+            let top_h = (m.y.max(0) as u32) + d;
+            ([0, 0, top_h, 0, 0, 0, 0, 0, start_x, end_x, 0, 0], [0, 0, top_h, 0])
+        }
+        Edge::Bottom => {
+            let bot_h = ((screen_h - (m.y + m.h)).max(0) as u32) + d;
+            ([0, 0, 0, bot_h, 0, 0, 0, 0, 0, 0, start_x, end_x], [0, 0, 0, bot_h])
+        }
+        Edge::Left => {
+            let left_w = (m.x.max(0) as u32) + d;
+            ([left_w, 0, 0, 0, start_y, end_y, 0, 0, 0, 0, 0, 0], [left_w, 0, 0, 0])
+        }
+        Edge::Right => {
+            let right_w = ((screen_w - (m.x + m.w)).max(0) as u32) + d;
+            ([0, right_w, 0, 0, 0, 0, start_y, end_y, 0, 0, 0, 0], [0, right_w, 0, 0])
+        }
+    }
 }
 
 impl Drop for Strip {
@@ -688,13 +742,20 @@ mod tests {
     }
 
     #[test]
-    fn compute_strut_handles_bottom_and_top_edges() {
+    fn compute_strut_handles_all_four_edges() {
+        use smooth_core::config::Edge;
         let m = Monitor { id: 1, name: "DP-1".into(), x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, primary: true };
-        let (b12, b4) = compute_strut(&m, 1080, false, 62);
+        let (b12, b4) = compute_strut(&m, 1920, 1080, Edge::Bottom, 62);
         assert_eq!(b12, [0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 1919]);
         assert_eq!(b4, [0, 0, 0, 62]);
-        let (t12, t4) = compute_strut(&m, 1080, true, 62);
+        let (t12, t4) = compute_strut(&m, 1920, 1080, Edge::Top, 62);
         assert_eq!(t12, [0, 0, 62, 0, 0, 0, 0, 0, 0, 1919, 0, 0]);
         assert_eq!(t4, [0, 0, 62, 0]);
+        let (l12, l4) = compute_strut(&m, 1920, 1080, Edge::Left, 62);
+        assert_eq!(l12, [62, 0, 0, 0, 0, 1079, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(l4, [62, 0, 0, 0]);
+        let (r12, r4) = compute_strut(&m, 1920, 1080, Edge::Right, 62);
+        assert_eq!(r12, [0, 62, 0, 0, 0, 0, 0, 1079, 0, 0, 0, 0]);
+        assert_eq!(r4, [0, 62, 0, 0]);
     }
 }

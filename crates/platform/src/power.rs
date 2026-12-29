@@ -211,6 +211,12 @@ fn read_xrandr_brightness(name: &str) -> Option<f32> {
     None
 }
 
+/// Whether multiple monitors are currently mirrored onto the same desktop rectangle.
+pub fn duplicated() -> bool {
+    let mons = crate::util::monitors();
+    mons.len() > 1 && mons.windows(2).any(|w| w[0].x == w[1].x && w[0].y == w[1].y)
+}
+
 pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {

@@ -1,15 +1,18 @@
-//! Wi-Fi, Ethernet and Bluetooth via `nmcli` and `bluetoothctl`.
+//! Wi-Fi, Ethernet, VPN, Hotspot, Airplane mode, and Bluetooth via `nmcli` and `bluetoothctl`.
 //!
 //! Forces `LC_ALL=C` on every `nmcli` / `bluetoothctl` call so localized desktops (PT-BR, ES, etc.)
 //! parse cleanly, posts network status before probing BlueZ, and watches `nmcli monitor` so
 //! boot-time DHCP / Wi-Fi association and cable plug/unplug update immediately.
+pub use smooth_core::bluetooth::{Bluetooth, DeviceKind};
+use crate::vpn::{self, Vpn};
 use crate::Post;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Wifi {
     pub ssid: String,
     pub signal: u32,
@@ -19,37 +22,76 @@ pub struct Wifi {
     pub profile: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Bluetooth {
-    pub name: String,
-    pub connected: bool,
-    pub battery: Option<u8>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub device: u128,
+    pub connect: bool,
+    pub failed: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Net {
     pub online: bool,
     pub name: String,
     pub wireless: bool,
     pub bars: u8,
     pub wifi: Option<bool>,
-    pub scanning: bool,
     pub bluetooth: Option<bool>,
+    pub airplane: Option<bool>,
+    pub flight: bool,
+    pub hotspot: Option<bool>,
+    pub vpns: Vec<Vpn>,
+    pub dialing: Option<(String, bool)>,
     pub networks: Vec<Wifi>,
+    pub scanning: bool,
     pub blocked: bool,
+    pub joining: Option<String>,
     pub failed: Option<String>,
     pub devices: Vec<Bluetooth>,
+    pub asked: Vec<Asked>,
+    pub switched: u32,
+}
+
+impl Net {
+    pub fn keep_switches(&mut self, shown: &Net) {
+        if self.switched < shown.switched {
+            self.wifi = shown.wifi;
+            self.bluetooth = shown.bluetooth;
+            self.airplane = shown.airplane;
+            self.hotspot = shown.hotspot;
+            self.switched = shown.switched;
+        }
+    }
+    pub fn asked(&self, d: &Bluetooth) -> Option<Asked> {
+        self.asked.iter().find(|a| a.device == d.container).copied()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Watch {
+    pub hotspot: bool,
+    pub vpn: bool,
 }
 
 pub enum Cmd {
     Refresh,
     Scan,
+    Scanned(Instant),
     Devices,
+    WatchDevices(bool),
     WifiPower(bool),
     BluetoothPower(bool),
+    Airplane(bool),
+    Hotspot(bool),
+    Vpn(String, bool),
+    Dialed(String, bool),
+    Watch(Watch),
+    Ask(u128, bool),
+    Asked(u128, bool, u8),
     Connect(String, Option<String>),
-    Check(String, u8),
+    Check(String, u8, bool, u32),
     Disconnect,
+    Forget(String),
 }
 
 fn run_out(cmd: &str, args: &[&str]) -> Option<String> {
@@ -126,8 +168,9 @@ fn parse_nm_devices(out: &str) -> (bool, bool, String, u8) {
             "wifi" => {
                 fallback.get_or_insert_with(|| (true, conn_name.to_string(), 3));
             }
-            "bridge" | "bond" | "team" | "tun" | "wireguard" | "gsm" | "cdma" | "bt" if fallback.is_none() && !conn_name.is_empty() && conn_name != "--" => {
-                // Keep lower-priority connected uplink if neither ethernet nor wifi is reported.
+            "bridge" | "bond" | "team" | "tun" | "wireguard" | "gsm" | "cdma" | "bt"
+                if fallback.is_none() && !conn_name.is_empty() && conn_name != "--" =>
+            {
                 fallback = Some((false, conn_name.to_string(), 4));
             }
             _ => {}
@@ -166,6 +209,12 @@ fn wifi_status(net: &mut Net) {
     net.wireless = wireless;
     net.name = name;
     net.bars = bars;
+    net.airplane = match (net.wifi, net.bluetooth) {
+        (Some(false), Some(false)) | (Some(false), None) => Some(true),
+        (Some(_), _) | (_, Some(_)) => Some(false),
+        _ => None,
+    };
+    net.flight = net.airplane == Some(true) && !net.online;
 }
 
 fn scan_wifi(rescan: bool) -> Vec<Wifi> {
@@ -224,7 +273,36 @@ fn bt_powered() -> Option<bool> {
         .map(|l| l.contains("yes"))
 }
 
-fn bt_status() -> (Option<bool>, Vec<Bluetooth>) {
+fn mac_to_u128(mac: &str) -> u128 {
+    let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    u128::from_str_radix(&hex, 16).unwrap_or(1).max(1)
+}
+
+fn bt_kind(info: &str) -> DeviceKind {
+    let icon = info
+        .lines()
+        .find(|l| l.trim_start().starts_with("Icon:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if icon.contains("headset") || icon.contains("headphone") {
+        DeviceKind::Headphones
+    } else if icon.contains("audio-card") || icon.contains("speaker") {
+        DeviceKind::Speaker
+    } else if icon.contains("keyboard") {
+        DeviceKind::Keyboard
+    } else if icon.contains("mouse") {
+        DeviceKind::Mouse
+    } else if icon.contains("gaming") || icon.contains("joystick") {
+        DeviceKind::Gamepad
+    } else if icon.contains("phone") {
+        DeviceKind::Phone
+    } else {
+        DeviceKind::Other
+    }
+}
+
+fn bt_status(macs: &mut HashMap<u128, String>) -> (Option<bool>, Vec<Bluetooth>) {
     let powered = bt_powered();
     let mut devices = vec![];
     if powered == Some(true) {
@@ -244,16 +322,21 @@ fn bt_status() -> (Option<bool>, Vec<Bluetooth>) {
                     .and_then(|l| l.split('(').nth(1))
                     .and_then(|s| s.split(')').next())
                     .and_then(|n| n.trim().parse::<u8>().ok());
-                devices.push(Bluetooth { name, connected, battery });
+                let kind = bt_kind(&info);
+                let container = mac_to_u128(mac);
+                let audio = matches!(kind, DeviceKind::Headphones | DeviceKind::Speaker)
+                    || info.contains("0000110b-")
+                    || info.contains("0000111e-");
+                macs.insert(container, mac.to_string());
+                devices.push(Bluetooth { name, connected, battery, kind, container, audio });
             }
         }
     }
+    devices.sort_by_key(|d| (!d.connected, d.name.to_lowercase()));
     (powered, devices)
 }
 
-/// Watch `nmcli monitor` so connection changes (boot DHCP, Wi-Fi associate, cable plug, wake)
-/// trigger an immediate status refresh without polling.
-fn spawn_nm_monitor(tx: Sender<Cmd>) {
+fn spawn_nm_monitor(tx: Sender<Cmd>, changed: Post<()>) {
     crate::util::thread("net-watch", move || {
         loop {
             let Ok(mut child) = Command::new("nmcli")
@@ -285,6 +368,7 @@ fn spawn_nm_monitor(tx: Sender<Cmd>) {
                 {
                     if last_sent.elapsed() >= Duration::from_millis(350) {
                         last_sent = Instant::now();
+                        changed(());
                         if tx.send(Cmd::Refresh).is_err() {
                             let _ = child.kill();
                             let _ = child.wait();
@@ -302,32 +386,91 @@ fn spawn_nm_monitor(tx: Sender<Cmd>) {
     });
 }
 
-pub fn start(post: Post<Net>) -> Sender<Cmd> {
+pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
     let (tx, rx) = channel();
-    spawn_nm_monitor(tx.clone());
+    spawn_nm_monitor(tx.clone(), changed);
     crate::util::thread("network", move || {
         let started = Instant::now();
         let mut net = Net::default();
         let mut last: Option<Net> = None;
         let mut cmd = Cmd::Refresh;
         let mut bt_checked = false;
+        let mut watch_devices = false;
+        let mut watch = Watch::default();
+        let mut macs: HashMap<u128, String> = HashMap::new();
         loop {
             let scan = matches!(cmd, Cmd::Scan);
-            let devices = matches!(cmd, Cmd::Devices);
-            let bt_change = matches!(cmd, Cmd::BluetoothPower(_));
+            let devices = matches!(cmd, Cmd::Devices | Cmd::WatchDevices(true));
+            let bt_change = matches!(cmd, Cmd::BluetoothPower(_) | Cmd::Airplane(_) | Cmd::Ask(_, _));
             match cmd {
                 Cmd::WifiPower(on) => {
+                    net.switched += 1;
                     let _ = run_ok("nmcli", &["radio", "wifi", if on { "on" } else { "off" }]);
                 }
                 Cmd::BluetoothPower(on) => {
+                    net.switched += 1;
                     let _ = run_ok("bluetoothctl", &["power", if on { "on" } else { "off" }]);
+                }
+                Cmd::Airplane(on) => {
+                    net.switched += 1;
+                    let _ = run_ok("nmcli", &["radio", "all", if on { "off" } else { "on" }]);
+                    let _ = run_ok("bluetoothctl", &["power", if on { "off" } else { "on" }]);
+                }
+                Cmd::Hotspot(on) => {
+                    net.switched += 1;
+                    let _ = crate::hotspot::switch(on);
+                    net.hotspot = crate::hotspot::get();
+                }
+                Cmd::Vpn(name, on) => {
+                    net.dialing = Some((name.clone(), on));
+                    last = Some(net.clone());
+                    post(net.clone());
+                    let _ = vpn::switch(&name, on);
+                    net.dialing = None;
+                    net.vpns = vpn::list();
+                }
+                Cmd::Dialed(_, _) => {
+                    net.dialing = None;
+                    net.vpns = vpn::list();
+                }
+                Cmd::Watch(w) => {
+                    watch = w;
+                    if w.hotspot {
+                        net.hotspot = crate::hotspot::get();
+                    }
+                    if w.vpn {
+                        net.vpns = vpn::list();
+                    }
+                }
+                Cmd::WatchDevices(on) => {
+                    watch_devices = on;
+                }
+                Cmd::Ask(id, on) => {
+                    if let Some(mac) = macs.get(&id).cloned() {
+                        net.asked.retain(|a| a.device != id);
+                        net.asked.push(Asked { device: id, connect: on, failed: false });
+                        last = Some(net.clone());
+                        post(net.clone());
+                        let ok = run_ok("bluetoothctl", &[if on { "connect" } else { "disconnect" }, &mac]);
+                        net.asked.retain(|a| a.device != id);
+                        if !ok {
+                            net.asked.push(Asked { device: id, connect: on, failed: true });
+                        }
+                    }
+                }
+                Cmd::Asked(id, _, _) => {
+                    net.asked.retain(|a| a.device != id);
                 }
                 Cmd::Connect(ssid, pw) => {
                     net.failed = None;
+                    net.joining = Some(ssid.clone());
+                    last = Some(net.clone());
+                    post(net.clone());
                     let ok = match pw {
                         Some(p) if !p.is_empty() => run_ok("nmcli", &["dev", "wifi", "connect", &ssid, "password", &p]),
                         _ => run_ok("nmcli", &["dev", "wifi", "connect", &ssid]),
                     };
+                    net.joining = None;
                     if !ok {
                         net.failed = Some(ssid);
                     }
@@ -342,7 +485,11 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                         let _ = run_ok("nmcli", &["dev", "disconnect", &dev]);
                     }
                 }
-                Cmd::Check(_, _) | Cmd::Refresh | Cmd::Scan | Cmd::Devices => {}
+                Cmd::Forget(ssid) => {
+                    let _ = run_ok("nmcli", &["connection", "delete", "id", &ssid]);
+                    net.networks = scan_wifi(false);
+                }
+                Cmd::Check(_, _, _, _) | Cmd::Scanned(_) | Cmd::Refresh | Cmd::Scan | Cmd::Devices => {}
             }
             if scan {
                 net.scanning = true;
@@ -350,6 +497,12 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 post(net.clone());
             }
             wifi_status(&mut net);
+            if watch.hotspot {
+                net.hotspot = crate::hotspot::get();
+            }
+            if watch.vpn {
+                net.vpns = vpn::list();
+            }
             // Publish network online/Wi-Fi state immediately before touching BlueZ so a slow
             // bluetoothd at boot never delays the network indicator.
             if !scan && last.as_ref() != Some(&net) {
@@ -365,13 +518,12 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                     }
                 }
             }
-            if devices || bt_change {
-                let (bt, devs) = bt_status();
+            if devices || bt_change || watch_devices {
+                let (bt, devs) = bt_status(&mut macs);
                 net.bluetooth = bt;
                 net.devices = devs;
                 bt_checked = true;
             } else if !bt_checked {
-                // Only check controller power state (fast single call, no per-device info queries).
                 net.bluetooth = bt_powered();
                 bt_checked = true;
             }
@@ -379,15 +531,15 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 last = Some(net.clone());
                 post(net.clone());
             }
-            // Retry quickly during early boot if NetworkManager is still connecting.
             let wait = if !net.online && started.elapsed() < Duration::from_secs(45) {
                 Duration::from_secs(2)
+            } else if watch_devices {
+                Duration::from_secs(15)
             } else {
                 Duration::from_secs(30)
             };
             cmd = match rx.recv_timeout(wait) {
                 Ok(mut c) => {
-                    // Coalesce burst Refresh events from `nmcli monitor`, keeping explicit user actions.
                     while let Ok(next) = rx.try_recv() {
                         if matches!(c, Cmd::Refresh) || !matches!(next, Cmd::Refresh) {
                             c = next;

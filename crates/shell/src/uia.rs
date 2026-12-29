@@ -21,6 +21,10 @@ pub fn publish(_a: &App) {}
 
 pub fn announce(_a: &App, _text: &str) {}
 
+pub fn listening() -> bool {
+    false
+}
+
 pub fn focused(_a: &App) {}
 
 pub fn forget(_win: isize) {}

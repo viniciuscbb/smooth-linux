@@ -2,6 +2,7 @@
 //! All coordinates are device-independent pixels, rasterised with `tiny-skia` + `cosmic-text`.
 use crate::gfx::Gfx;
 use crate::icons;
+use crate::reading::{reads_rtl, shown};
 use cosmic_text::{fontdb, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
@@ -34,8 +35,18 @@ pub struct TextStyle {
     pub wrap: bool,
 }
 
-/// The size of a line of text, by its text, size and weight.
-type Widths = HashMap<(String, u32, u16), (f32, f32)>;
+/// The size of a line of text, by its text, size, weight and digits.
+type Widths = HashMap<(String, u32, u16, char), (f32, f32)>;
+
+/// The sign that points the other way, for those that mean "back" and "further".
+fn turned(glyph: char) -> char {
+    match glyph {
+        '\u{e76b}' => '\u{e76c}',
+        '\u{e76c}' => '\u{e76b}',
+        '\u{e72b}' => '\u{e72a}',
+        g => g,
+    }
+}
 
 /// Fonts; shared across the whole process.
 pub struct Shared {
@@ -43,9 +54,10 @@ pub struct Shared {
     pub(crate) swash: RefCell<SwashCache>,
     family: RefCell<Option<String>>,
     locale: RefCell<String>,
+    zero: Cell<char>,
     widths: RefCell<Widths>,
     /// Texts that did not fit; only kept once `cut()` has been asked for.
-    cut: RefCell<Option<Vec<String>>>,
+    cut: RefCell<Option<std::collections::BTreeSet<String>>>,
     /// Whether the full system font database has been scanned (lazy fallback for custom fonts).
     full_db: Cell<bool>,
 }
@@ -121,10 +133,15 @@ fn fast_font_system() -> (FontSystem, bool) {
             load_font_file(&mut db, &mut seen, &Path::new(dir).join(file));
         }
     }
-    // Load crisp sans, mono, emoji, and CJK fallbacks directly from standard Linux paths.
+    // Load crisp sans, mono, emoji, CJK, and international script fallbacks directly from standard Linux paths.
     for path in [
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
         "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -167,6 +184,7 @@ impl Shared {
             swash: RefCell::new(SwashCache::new()),
             family: RefCell::new(default_fam),
             locale: RefCell::new(String::new()),
+            zero: Cell::new('0'),
             widths: RefCell::new(HashMap::new()),
             cut: RefCell::new(None),
             full_db: Cell::new(full_db),
@@ -194,17 +212,49 @@ impl Shared {
             self.fonts.borrow_mut().db_mut().load_system_fonts();
         }
     }
-    /// Language tag (such as `zh-TW` or `ja`) for text layout caches.
-    pub fn set_locale(&self, tag: &str) {
+    /// Language tag (such as `zh-TW` or `ja`) and the first digit of the locale. Returns whether that is news.
+    pub fn set_locale(&self, tag: &str, zero: char) -> bool {
         let mut loc = self.locale.borrow_mut();
-        if *loc != tag {
+        let news = self.zero.replace(zero) != zero || *loc != tag;
+        if news {
             *loc = tag.into();
             self.widths.borrow_mut().clear();
         }
+        news
     }
     /// Texts that had to end with `…` since the last call, and starts recording them.
     pub fn cut(&self) -> Vec<String> {
-        self.cut.borrow_mut().replace(vec![]).unwrap_or_default()
+        self.cut.replace(Some(Default::default())).into_iter().flatten().collect()
+    }
+    /// The typefaces installed on the system, sorted alphabetically.
+    pub fn families(&self) -> Vec<String> {
+        let mut all: Vec<String> = if let Ok(out) = Command::new("fc-list").args([":", "family"]).stderr(Stdio::null()).output() {
+            if out.status.success() {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .flat_map(|l| l.split(','))
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty() && !n.to_ascii_lowercase().contains("emoji") && !n.to_ascii_lowercase().contains("symbol") && !n.to_ascii_lowercase().contains("dingbat"))
+                    .map(String::from)
+                    .collect()
+            } else {
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+        if all.is_empty() {
+            all = self
+                .fonts
+                .borrow()
+                .db()
+                .faces()
+                .flat_map(|f| f.families.iter().map(|(n, _)| n.clone()))
+                .collect();
+        }
+        all.sort_by_cached_key(|n| n.to_lowercase());
+        all.dedup();
+        all
     }
     /// Empty name: use the system default sans-serif typeface (`Inter` if installed).
     pub fn set_family(&self, name: &str) {
@@ -250,19 +300,23 @@ impl Shared {
     }
     /// Width and height of one line, or of a wrapped paragraph.
     pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
+        self.measured(text, size, weight, wrap, self.zero.get())
+    }
+    fn measured(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>, zero: char) -> (f32, f32) {
         if text.is_empty() {
             return (0.0, size * 1.32);
         }
         if icons::is_weather_glyph(text) {
             return (size * 1.15, size * 1.15);
         }
-        let key = (text.to_string(), (size * 100.0) as u32, weight);
+        let key = (text.to_string(), (size * 100.0) as u32, weight, zero);
         if wrap.is_none() {
             if let Some(m) = self.widths.borrow().get(&key) {
                 return *m;
             }
         }
-        let (_, w, h) = self.layout_buffer(text, size, weight, wrap);
+        let s = shown(text, zero, false);
+        let (_, w, h) = self.layout_buffer(&s, size, weight, wrap);
         let out = (w, h);
         if wrap.is_none() {
             let mut cache = self.widths.borrow_mut();
@@ -273,20 +327,128 @@ impl Shared {
         }
         out
     }
-    /// Which character index is at `x` (in device-independent pixels).
-    pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32) -> usize {
-        if text.is_empty() || x <= 0.0 {
+    /// How far below the middle of the line its letters stand.
+    pub fn baseline(&self, text: &str, size: f32, weight: u16) -> f32 {
+        let (buf, _, _) = self.layout_buffer(if text.is_empty() { "A" } else { text }, size, weight, None);
+        if let Some(run) = buf.layout_runs().next() {
+            let lh = (size * 1.32).max(1.0);
+            (run.line_y - run.line_top) - lh * 0.5
+        } else {
+            size * 0.34
+        }
+    }
+    /// How wide a typed line is (verbatim digits).
+    pub fn typed(&self, text: &str, size: f32, weight: u16, _rtl: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.layout_buffer(text, size, weight, None).1
+    }
+    /// How far from the left edge of a typed line the caret stands behind `at` characters.
+    pub fn caret_at(&self, text: &str, size: f32, weight: u16, at: usize, rtl: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let (buf, w, _) = self.layout_buffer(text, size, weight, None);
+        let total = text.chars().count();
+        if at == 0 || at >= total {
+            return if (at == 0) == rtl { w } else { 0.0 };
+        }
+        let byte_idx = text.char_indices().nth(at).map_or(text.len(), |(i, _)| i);
+        if let Some(run) = buf.layout_runs().next() {
+            let run_left = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+            let run_left = if run_left.is_finite() { run_left } else { 0.0 };
+            for g in run.glyphs.iter() {
+                if byte_idx >= g.start && byte_idx < g.end {
+                    let c0 = text[..g.start.min(text.len())].chars().count();
+                    let c1 = text[..g.end.min(text.len())].chars().count();
+                    let span = (c1 - c0).max(1) as f32;
+                    let frac = (at.saturating_sub(c0) as f32 / span).clamp(0.0, 1.0);
+                    let gx = g.x - run_left;
+                    return if g.level.is_rtl() { gx + g.w * (1.0 - frac) } else { gx + g.w * frac };
+                }
+            }
+            // Fallback: find glyph immediately preceding byte_idx
+            let mut best = None;
+            for g in run.glyphs.iter() {
+                if g.end <= byte_idx {
+                    let gx = g.x - run_left;
+                    let edge = if g.level.is_rtl() { gx } else { gx + g.w };
+                    best = Some((g.end, edge));
+                }
+            }
+            if let Some((_, edge)) = best {
+                return edge;
+            }
+        }
+        if rtl { 0.0 } else { w }
+    }
+    /// Where the characters from `from` to `to` are: left and right edges from the left edge of a typed line.
+    pub fn pieces(&self, text: &str, size: f32, weight: u16, (from, to): (usize, usize), _rtl: bool) -> Vec<(f32, f32)> {
+        if from >= to || text.is_empty() {
+            return vec![];
+        }
+        let b0 = text.char_indices().nth(from).map_or(text.len(), |(i, _)| i);
+        let b1 = text.char_indices().nth(to).map_or(text.len(), |(i, _)| i);
+        let (buf, _, _) = self.layout_buffer(text, size, weight, None);
+        let mut all: Vec<(f32, f32)> = vec![];
+        if let Some(run) = buf.layout_runs().next() {
+            let run_left = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+            let run_left = if run_left.is_finite() { run_left } else { 0.0 };
+            for g in run.glyphs.iter() {
+                if g.end > b0 && g.start < b1 {
+                    let gx = g.x - run_left;
+                    let (mut left, mut right) = (gx, gx + g.w);
+                    all.retain(|p| {
+                        let touch = p.0 <= right + 0.5 && left <= p.1 + 0.5;
+                        if touch {
+                            (left, right) = (left.min(p.0), right.max(p.1));
+                        }
+                        !touch
+                    });
+                    all.push((left, right));
+                }
+            }
+        }
+        all
+    }
+    /// Which character index of a typed line is at `x`, counted from its left edge.
+    pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32, rtl: bool) -> usize {
+        if text.is_empty() {
             return 0;
         }
-        let (buf, _, _) = self.layout_buffer(text, size, weight, None);
+        let (buf, w, _) = self.layout_buffer(text, size, weight, None);
+        if rtl && (x <= 0.0 || x >= w) {
+            return if x <= 0.0 { text.chars().count() } else { 0 };
+        }
+        if !rtl && x <= 0.0 {
+            return 0;
+        }
         if let Some(run) = buf.layout_runs().next() {
+            let run_left = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+            let run_left = if run_left.is_finite() { run_left } else { 0.0 };
             for g in run.glyphs.iter() {
-                if x < g.x + g.w * 0.5 {
+                let gx = g.x - run_left;
+                if x >= gx - 0.01 && x <= gx + g.w + 0.01 {
+                    let c0 = text[..g.start.min(text.len())].chars().count();
+                    let c1 = text[..g.end.min(text.len())].chars().count();
+                    let span = (c1 - c0).max(1) as f32;
+                    let frac = if g.w > 0.0 {
+                        if g.level.is_rtl() { (gx + g.w - x) / g.w } else { (x - gx) / g.w }
+                    } else {
+                        0.0
+                    };
+                    return (c0 + (frac.clamp(0.0, 1.0) * span).round() as usize).min(c1);
+                }
+            }
+            for g in run.glyphs.iter() {
+                let gx = g.x - run_left;
+                if x < gx + g.w * 0.5 {
                     return text[..g.start.min(text.len())].chars().count();
                 }
             }
         }
-        text.chars().count()
+        if rtl { 0 } else { text.chars().count() }
     }
 }
 
@@ -334,6 +496,8 @@ pub struct Painter<'a> {
     seen: Rect,
     clips: Vec<Rect>,
     clip_mask: Option<Mask>,
+    mirrored: bool,
+    verbatim: Cell<bool>,
 }
 
 fn sk_col(v: Color) -> tiny_skia::Color {
@@ -353,7 +517,38 @@ impl<'a> Painter<'a> {
         Self::with_shared(pm, &_gfx.shared, scale, size)
     }
     pub(crate) fn with_shared(pm: &'a mut Pixmap, shared: &'a Shared, scale: f32, size: (f32, f32)) -> Self {
-        Self { pm: RefCell::new(pm), shared, origin: (0.0, 0.0), scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![], clip_mask: None }
+        Self {
+            pm: RefCell::new(pm),
+            shared,
+            origin: (0.0, 0.0),
+            scale,
+            size,
+            seen: rect(0.0, 0.0, size.0, size.1),
+            clips: vec![],
+            clip_mask: None,
+            mirrored: false,
+            verbatim: Cell::new(false),
+        }
+    }
+    pub fn mirror(&mut self, on: bool) {
+        self.mirrored = on;
+    }
+    pub fn mirrored(&self) -> bool {
+        self.mirrored
+    }
+    pub fn verbatim(&self, draw: impl FnOnce()) {
+        let before = self.verbatim.replace(true);
+        draw();
+        self.verbatim.set(before);
+    }
+    fn zero(&self) -> char {
+        if self.verbatim.get() { '0' } else { self.shared.zero.get() }
+    }
+    fn at(&self, a: Rect) -> Rect {
+        if self.mirrored { a.mirror(self.size.0) } else { a }
+    }
+    fn at_x(&self, x: f32) -> f32 {
+        if self.mirrored { self.size.0 - x } else { x }
     }
     pub fn shared(&self) -> &'a Shared {
         self.shared
@@ -362,6 +557,7 @@ impl<'a> Painter<'a> {
         rect(0.0, 0.0, self.size.0, self.size.1)
     }
     pub fn sees(&self, a: Rect) -> bool {
+        let a = self.at(a);
         a.x < self.seen.right() && a.right() > self.seen.x && a.y < self.seen.bottom() && a.bottom() > self.seen.y
     }
     fn tf(&self) -> Transform {
@@ -406,6 +602,7 @@ impl<'a> Painter<'a> {
         if col.a <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
+        let a = self.at(a);
         if let Some(path) = icons::rounded_rect(a.x, a.y, a.w, a.h, radius) {
             self.pm.borrow_mut().fill_path(&path, &solid_paint(col), FillRule::Winding, self.tf(), self.clip_mask.as_ref());
         }
@@ -414,9 +611,11 @@ impl<'a> Painter<'a> {
         if a.w <= 0.0 || a.h <= 0.0 || stops.is_empty() || !self.sees(a) {
             return;
         }
-        let end = if horizontal { Point::from_xy(a.right(), a.y) } else { Point::from_xy(a.x, a.bottom()) };
+        let start = Point::from_xy(self.at_x(a.x), a.y);
+        let end = if horizontal { Point::from_xy(self.at_x(a.right()), a.y) } else { Point::from_xy(start.x, a.bottom()) };
+        let a = self.at(a);
         let gstops: Vec<_> = stops.iter().map(|(pos, col)| GradientStop::new(pos.clamp(0.0, 1.0), sk_col(*col))).collect();
-        let Some(shader) = LinearGradient::new(Point::from_xy(a.x, a.y), end, gstops, SpreadMode::Pad, Transform::identity()) else {
+        let Some(shader) = LinearGradient::new(start, end, gstops, SpreadMode::Pad, Transform::identity()) else {
             return;
         };
         if let Some(path) = icons::rounded_rect(a.x, a.y, a.w, a.h, radius) {
@@ -430,7 +629,7 @@ impl<'a> Painter<'a> {
         if col.a <= 0.0 || width <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
-        let a = a.inset(width * 0.5, width * 0.5);
+        let a = self.at(a).inset(width * 0.5, width * 0.5);
         let q = (radius - width * 0.5).max(0.0);
         if let Some(path) = icons::rounded_rect(a.x, a.y, a.w, a.h, q) {
             let st = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
@@ -441,7 +640,7 @@ impl<'a> Painter<'a> {
         if col.a <= 0.0 || radius <= 0.0 {
             return;
         }
-        if let Some(path) = PathBuilder::from_circle(x, y, radius) {
+        if let Some(path) = PathBuilder::from_circle(self.at_x(x), y, radius) {
             self.pm.borrow_mut().fill_path(&path, &solid_paint(col), FillRule::Winding, self.tf(), self.clip_mask.as_ref());
         }
     }
@@ -449,6 +648,7 @@ impl<'a> Painter<'a> {
         if col.a <= 0.0 || radius <= 0.0 || width <= 0.0 || (to - from).abs() < 1e-4 {
             return;
         }
+        let x = self.at_x(x);
         let steps = (((to - from).abs() * 32.0).ceil() as usize).max(8);
         let mut pb = PathBuilder::new();
         for i in 0..=steps {
@@ -466,9 +666,28 @@ impl<'a> Painter<'a> {
             self.pm.borrow_mut().stroke_path(&path, &solid_paint(col), &st, self.tf(), self.clip_mask.as_ref());
         }
     }
+    /// Closed outlines filled with a colour, counted from the corner of `a`. One inside of another is a hole.
+    pub fn contours(&self, all: &[Vec<(f32, f32)>], a: Rect, col: Color) {
+        if col.a <= 0.0 || all.is_empty() || !self.sees(a) {
+            return;
+        }
+        let a = self.at(a);
+        let mut pb = PathBuilder::new();
+        for o in all {
+            let Some((first, rest)) = o.split_first() else { continue };
+            pb.move_to(a.x + first.0, a.y + first.1);
+            for p in rest {
+                pb.line_to(a.x + p.0, a.y + p.1);
+            }
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            self.pm.borrow_mut().fill_path(&path, &solid_paint(col), FillRule::EvenOdd, self.tf(), self.clip_mask.as_ref());
+        }
+    }
     pub fn ring(&self, x: f32, y: f32, radius: f32, width: f32, value: f32, col: Color, track: Color) {
         let start = -std::f32::consts::FRAC_PI_2;
-        if let Some(path) = PathBuilder::from_circle(x, y, radius) {
+        if let Some(path) = PathBuilder::from_circle(self.at_x(x), y, radius) {
             let st = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
             self.pm.borrow_mut().stroke_path(&path, &solid_paint(track), &st, self.tf(), self.clip_mask.as_ref());
         }
@@ -482,15 +701,17 @@ impl<'a> Painter<'a> {
             return;
         }
         let dx = a.w / (values.len() - 1) as f32;
-        let pt = |i: usize, v: f32| (a.x + i as f32 * dx, a.bottom() - v.clamp(0.0, 1.0) * a.h);
+        let pt = |i: usize, v: f32| (self.at_x(a.x + i as f32 * dx), a.bottom() - v.clamp(0.0, 1.0) * a.h);
         if fill {
             let mut pb = PathBuilder::new();
-            pb.move_to(a.x, a.bottom());
+            let first_x = pt(0, values[0]).0;
+            let last_x = pt(values.len() - 1, values[values.len() - 1]).0;
+            pb.move_to(first_x, a.bottom());
             for (i, &v) in values.iter().enumerate() {
                 let (px, py) = pt(i, v);
                 pb.line_to(px, py);
             }
-            pb.line_to(a.right(), a.bottom());
+            pb.line_to(last_x, a.bottom());
             pb.close();
             if let Some(path) = pb.finish() {
                 let gstops = vec![
@@ -525,8 +746,14 @@ impl<'a> Painter<'a> {
         }
         // Custom vector weather symbols (sharp, no emoji font needed)
         if icons::is_weather_glyph(s) {
-            let shifted = rect(a.x + self.origin.0, a.y + self.origin.1, a.w, a.h);
-            let icon_rect = match t.align {
+            let ma = self.at(a);
+            let shifted = rect(ma.x + self.origin.0, ma.y + self.origin.1, ma.w, ma.h);
+            let align = match t.align {
+                Align::Left if self.mirrored => Align::Right,
+                Align::Right if self.mirrored => Align::Left,
+                other => other,
+            };
+            let icon_rect = match align {
                 Align::Left => rect(shifted.x, shifted.y, t.size.min(shifted.w), shifted.h),
                 Align::Center => shifted,
                 Align::Right => rect(shifted.right() - t.size.min(shifted.w), shifted.y, t.size.min(shifted.w), shifted.h),
@@ -543,6 +770,14 @@ impl<'a> Painter<'a> {
                 }
             }
         }
+        let rtl = self.mirrored && reads_rtl(s);
+        let disp = shown(s, self.zero(), rtl);
+        let align = match t.align {
+            Align::Left if self.mirrored => Align::Right,
+            Align::Right if self.mirrored => Align::Left,
+            other => other,
+        };
+        let a = self.at(a);
         let k = self.scale;
         let px_size = (t.size * k).max(1.0);
         let line_h = (t.size * 1.32 * k).max(1.0);
@@ -551,15 +786,15 @@ impl<'a> Painter<'a> {
         let fam = self.shared.family.borrow().clone();
         let attrs = Shared::make_attrs(&fam, t.weight);
         let draw_str: String = if !t.wrap && a.w > 8.0 {
-            let e = ellipsize(&mut fonts, s, attrs, px_size, line_h, a.w * k);
-            if e != s {
+            let e = ellipsize(&mut fonts, &disp, attrs, px_size, line_h, a.w * k);
+            if e != disp.as_ref() {
                 if let Some(cut) = self.shared.cut.borrow_mut().as_mut() {
-                    cut.push(s.to_string());
+                    cut.insert(s.to_string());
                 }
             }
             e
         } else {
-            s.to_string()
+            disp.into_owned()
         };
         let mut buf = Buffer::new(&mut fonts, Metrics::new(px_size, line_h));
         buf.set_wrap(&mut fonts, if t.wrap { Wrap::Word } else { Wrap::None });
@@ -592,10 +827,12 @@ impl<'a> Painter<'a> {
         let data = pm.data_mut();
 
         for run in buf.layout_runs() {
-            let align_dx = match t.align {
-                Align::Left => 0.0,
-                Align::Center => (a.w * k - run.line_w) * 0.5,
-                Align::Right => a.w * k - run.line_w,
+            let run_left = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+            let run_left = if run_left.is_finite() { run_left } else { 0.0 };
+            let align_dx = match align {
+                Align::Left => -run_left,
+                Align::Center => (a.w * k - run.line_w) * 0.5 - run_left,
+                Align::Right => a.w * k - run.line_w - run_left,
             };
             let line_top = base_y + run.line_top;
             for glyph in run.glyphs.iter() {
@@ -666,17 +903,87 @@ impl<'a> Painter<'a> {
             }
         }
     }
+    /// What somebody has typed or copied: whole, with its own digits, aligned with `caret_at` and `pieces`.
+    pub fn typed(&self, s: &str, a: Rect, size: f32, weight: u16, col: Color, rtl: bool) {
+        if s.is_empty() || col.a <= 0.0 {
+            return;
+        }
+        let w = self.shared.typed(s, size, weight, rtl).max(1.0);
+        let at = rect(a.x, a.y, w + 4.0, a.h);
+        self.verbatim(|| {
+            let saved = self.mirrored;
+            let draw_a = if saved { rect(self.size.0 - a.x - w, a.y, w + 4.0, a.h) } else { at };
+            // Render without ellipsis or digit conversion, clipped only by current clip_mask.
+            let k = self.scale;
+            let px_size = (size * k).max(1.0);
+            let line_h = (size * 1.32 * k).max(1.0);
+            let mut fonts = self.shared.fonts.borrow_mut();
+            let mut swash = self.shared.swash.borrow_mut();
+            let fam = self.shared.family.borrow().clone();
+            let attrs = Shared::make_attrs(&fam, weight);
+            let mut buf = Buffer::new(&mut fonts, Metrics::new(px_size, line_h));
+            buf.set_wrap(&mut fonts, Wrap::None);
+            buf.set_size(&mut fonts, Some(1e5), Some(1e5));
+            buf.set_text(&mut fonts, s, attrs, Shaping::Advanced);
+            buf.shape_until_scroll(&mut fonts, false);
+            let base_y = (draw_a.y + self.origin.1) * k + (draw_a.h * k - line_h) * 0.5;
+            let base_x = (draw_a.x + self.origin.0) * k;
+            let mut pm = self.pm.borrow_mut();
+            let pw = pm.width() as i32;
+            let ph = pm.height() as i32;
+            let cr = (col.r.clamp(0.0, 1.0) * 255.0) as f32;
+            let cg = (col.g.clamp(0.0, 1.0) * 255.0) as f32;
+            let cb = (col.b.clamp(0.0, 1.0) * 255.0) as f32;
+            let ca = col.a.clamp(0.0, 1.0);
+            let mask_data = self.clip_mask.as_ref().map(|m| m.data());
+            let data = pm.data_mut();
+            for run in buf.layout_runs() {
+                let line_top = base_y + run.line_top;
+                for glyph in run.glyphs.iter() {
+                    let phys = glyph.physical((base_x, line_top + run.line_y - run.line_top), 1.0);
+                    let Some(img) = swash.get_image(&mut fonts, phys.cache_key) else { continue };
+                    let gx = phys.x + img.placement.left;
+                    let gy = phys.y - img.placement.top;
+                    let iw = img.placement.width as i32;
+                    let ih = img.placement.height as i32;
+                    if matches!(img.content, cosmic_text::SwashContent::Mask) {
+                        for iy in 0..ih {
+                            let py = gy + iy;
+                            if py < 0 || py >= ph { continue; }
+                            for ix in 0..iw {
+                                let px = gx + ix;
+                                if px < 0 || px >= pw { continue; }
+                                let idx = (py * pw + px) as usize;
+                                let mut cov = img.data[(iy * iw + ix) as usize] as f32 / 255.0;
+                                if let Some(md) = mask_data { cov *= md[idx] as f32 / 255.0; }
+                                let sa = cov * ca;
+                                if sa <= 0.001 { continue; }
+                                let o = idx * 4;
+                                let inv = 1.0 - sa;
+                                data[o] = (cr * sa + data[o] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 1] = (cg * sa + data[o + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 2] = (cb * sa + data[o + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                                data[o + 3] = (255.0 * sa + data[o + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
-        self.shared.measure(s, size, weight, None).0
+        self.shared.measured(s, size, weight, None, self.zero()).0
     }
     pub fn height(&self, s: &str, size: f32, weight: u16, w: f32) -> f32 {
-        self.shared.measure(s, size, weight, Some(w)).1
+        self.shared.measured(s, size, weight, Some(w), self.zero()).1
     }
     pub fn icon(&self, glyph: char, a: Rect, size: f32, col: Color) {
         if col.a <= 0.0 || !self.sees(a) {
             return;
         }
-        let shifted = rect(a.x + self.origin.0, a.y + self.origin.1, a.w, a.h);
+        let glyph = if self.mirrored { turned(glyph) } else { glyph };
+        let ma = self.at(a);
+        let shifted = rect(ma.x + self.origin.0, ma.y + self.origin.1, ma.w, ma.h);
         if !icons::draw_glyph(*self.pm.borrow_mut(), glyph, shifted, size * 1.08, col, self.scale) {
             self.stroke(a.center(size * 0.65, size * 0.65), size * 0.325, 1.4, col.alpha(col.a * 0.6));
         }
@@ -686,6 +993,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let Some(src) = b.pixmap() else { return };
+        let a = self.at(a);
         let sx = a.w / b.w as f32;
         let sy = a.h / b.h as f32;
         let cover = sx.max(sy);
@@ -717,6 +1025,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let Some(src) = b.pixmap() else { return };
+        let a = self.at(a);
         let k = (a.w / b.w as f32).min(a.h / b.h as f32);
         let dw = b.w as f32 * k;
         let dh = b.h as f32 * k;
@@ -727,6 +1036,7 @@ impl<'a> Painter<'a> {
         self.pm.borrow_mut().draw_pixmap(0, 0, src.as_ref().as_ref(), &paint, tf, self.clip_mask.as_ref());
     }
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
+        let r = self.at(r);
         let old_origin = self.origin;
         let old_size = self.size;
         let old_seen = self.seen;
@@ -739,6 +1049,7 @@ impl<'a> Painter<'a> {
         self.seen = old_seen;
     }
     pub fn clip(&mut self, a: Rect) {
+        let a = self.at(a);
         self.clips.push(a.offset(self.origin.0, self.origin.1));
         self.rebuild_mask();
     }

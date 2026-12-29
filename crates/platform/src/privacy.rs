@@ -10,6 +10,33 @@ pub struct InUse {
     pub camera: Vec<String>,
 }
 
+/// System boot Unix timestamp in seconds (from `/proc/stat`).
+pub fn boot() -> u64 {
+    std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Whether another program is currently capturing/sharing the screen via PipeWire.
+pub fn shared() -> bool {
+    let Ok(out) = Command::new("pw-dump").stderr(Stdio::null()).output() else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(vals) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else { return false };
+    vals.iter().any(|v| {
+        let props = &v["info"]["props"];
+        let media_class = props["media.class"].as_str().unwrap_or("");
+        let state = v["info"]["state"].as_str().unwrap_or("");
+        let name = props["node.name"].as_str().unwrap_or("").to_ascii_lowercase();
+        state == "running" && media_class == "Stream/Input/Video" && (name.contains("screen") || name.contains("xdg-desktop-portal") || name.contains("obs") || name.contains("discord") || name.contains("zoom") || name.contains("meet"))
+    })
+}
+
 /// Zero-spawn check of ALSA capture substreams in `/proc/asound`.
 /// Returns `true` immediately when any onboard/USB/PCI microphone is actively recording.
 fn any_alsa_capture_running() -> bool {

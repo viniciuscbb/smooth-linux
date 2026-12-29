@@ -6,18 +6,37 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat};
 use x11rb::rust_connection::RustConnection;
 
-pub fn file() -> Option<String> {
-    let run = |bin: &str, args: &[&str]| -> Option<String> {
-        let out = Command::new(bin).args(args).stderr(Stdio::null()).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    run("zenity", &["--file-selection", "--title=Choose image", "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.svg"])
-        .or_else(|| run("kdialog", &["--getopenfilename", ".", "*.png *.jpg *.jpeg *.webp *.svg"]))
-        .or_else(|| run("yad", &["--file", "--title=Choose image"]))
+fn run_dialog(bin: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(bin).args(args).stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+pub fn picture() -> Option<String> {
+    run_dialog("zenity", &["--file-selection", "--title=Choose image", "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.svg *.ico"])
+        .or_else(|| run_dialog("kdialog", &["--getopenfilename", ".", "*.png *.jpg *.jpeg *.webp *.svg *.ico"]))
+        .or_else(|| run_dialog("yad", &["--file", "--title=Choose image"]))
+}
+
+pub fn program() -> Option<String> {
+    run_dialog("zenity", &["--file-selection", "--title=Choose application", "--file-filter=Applications | *.desktop *.AppImage *"])
+        .or_else(|| run_dialog("kdialog", &["--getopenfilename", "/usr/share/applications", "*.desktop *.AppImage *"]))
+        .or_else(|| run_dialog("yad", &["--file", "--title=Choose application"]))
+}
+
+pub fn settings(save: bool) -> Option<String> {
+    if save {
+        run_dialog("zenity", &["--file-selection", "--save", "--confirm-overwrite", "--filename=Smooth.toml", "--file-filter=Smooth settings | *.toml"])
+            .or_else(|| run_dialog("kdialog", &["--getsavefilename", "Smooth.toml", "*.toml"]))
+            .or_else(|| run_dialog("yad", &["--file", "--save", "--confirm-overwrite", "--filename=Smooth.toml"]))
+    } else {
+        run_dialog("zenity", &["--file-selection", "--title=Import settings", "--file-filter=Smooth settings | *.toml"])
+            .or_else(|| run_dialog("kdialog", &["--getopenfilename", ".", "*.toml"]))
+            .or_else(|| run_dialog("yad", &["--file", "--title=Import settings"]))
+    }
 }
 
 pub fn colour(link: &Link) {

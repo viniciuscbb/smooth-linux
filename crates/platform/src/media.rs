@@ -22,6 +22,7 @@ pub struct Track {
     pub can_next: bool,
     pub can_prev: bool,
     pub can_seek: bool,
+    pub source: Option<usize>,
     pub sources: usize,
 }
 
@@ -41,7 +42,7 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f64),
-    Other,
+    Source(usize),
     Players,
     Preview(u64, Button),
 }
@@ -62,6 +63,20 @@ pub struct Player {
     pub can_play_pause: bool,
     pub can_prev: bool,
     pub can_next: bool,
+}
+
+static QUIET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Players the user asked to keep out of the pill (e.g. a browser).
+pub fn quiet(players: &[String]) {
+    if let Ok(mut g) = QUIET.lock() {
+        *g = players.iter().map(|s| s.to_ascii_lowercase()).collect();
+    }
+}
+
+fn is_quiet(bus: &str) -> bool {
+    let app = bus.strip_prefix("org.mpris.MediaPlayer2.").unwrap_or(bus).to_ascii_lowercase();
+    QUIET.lock().ok().is_some_and(|g| g.iter().any(|q| !q.is_empty() && app.contains(q)))
 }
 
 fn list_mpris(conn: &Connection) -> Vec<String> {
@@ -122,6 +137,7 @@ fn load_cover(url: &str, cache: &mut (String, Option<Arc<Pixels>>)) -> Option<Ar
 fn read_track(
     conn: &Connection,
     bus: &str,
+    source: usize,
     sources: usize,
     cover_cache: &mut (String, Option<Arc<Pixels>>),
 ) -> Option<(Track, Option<String>)> {
@@ -192,6 +208,7 @@ fn read_track(
             can_next,
             can_prev,
             can_seek,
+            source: Some(source),
             sources,
         },
         track_id,
@@ -209,7 +226,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut last_players: Vec<Player> = vec![];
         let mut force_post = false;
         loop {
-            let buses = list_mpris(&conn);
+            let buses: Vec<String> = list_mpris(&conn).into_iter().filter(|b| !is_quiet(b)).collect();
             let players: Vec<Player> = buses
                 .iter()
                 .enumerate()
@@ -257,8 +274,9 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     idx = pos;
                 }
             }
-            let current = if buses.is_empty() { None } else { Some(&buses[idx % buses.len()]) };
-            let read = current.and_then(|b| read_track(&conn, b, buses.len(), &mut cover_cache));
+            let cur_idx = if buses.is_empty() { 0 } else { idx % buses.len() };
+            let current = buses.get(cur_idx);
+            let read = current.and_then(|b| read_track(&conn, b, cur_idx, buses.len(), &mut cover_cache));
             let (track, track_id) = match read {
                 Some((t, tid)) => (Some(t), tid),
                 None => (None, None),
@@ -276,8 +294,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             let wait = if playing_now { Duration::from_secs(2) } else { Duration::from_secs(5) };
             match rx.recv_timeout(wait) {
                 Ok(cmd) => match cmd {
-                    Cmd::Other if !buses.is_empty() => {
-                        idx = (idx + 1) % buses.len();
+                    Cmd::Source(n) if !buses.is_empty() => {
+                        idx = n % buses.len();
                         pinned_bus = Some(buses[idx].clone());
                         force_post = true;
                     }

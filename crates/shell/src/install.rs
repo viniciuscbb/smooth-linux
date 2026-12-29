@@ -21,6 +21,20 @@ pub fn autostart() -> bool {
     autostart_path().is_some_and(|p| p.exists())
 }
 
+pub fn mend_autostart() {
+    if autostart() {
+        let _ = set_autostart(true);
+    }
+}
+
+pub fn installed() -> bool {
+    bin_path().is_some_and(|p| p.exists())
+}
+
+pub fn begin() -> Done {
+    install()
+}
+
 pub fn set_autostart(on: bool) -> Done {
     let Some(p) = autostart_path() else { return Err("no HOME directory".into()) };
     if on {

@@ -23,22 +23,27 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub shadow_reach: f32,
     pub shadow_alpha: f32,
+    pub shadow_drop: (f32, f32),
     pub blur_sigma: f32,
     pub scale: f32,
 }
 
 impl GlassStyle {
-    pub fn new(_gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> crate::Result<GlassStyle> {
+    /// `round`: 1 for a shadow of round corners, 0 for square ones. `way`: direction it falls, `(0, 1)` is down.
+    pub fn new(_gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, (strength, _round): (f32, f32), way: (f32, f32)) -> crate::Result<GlassStyle> {
         let strength = strength.clamp(0.0, 1.5);
         let blur_sigma = match backdrop {
             Backdrop::Solid => 0.0,
-            Backdrop::Wallpaper => 20.0 * strength * scale,
-            Backdrop::Live => 24.0 * strength * scale,
+            Backdrop::Wallpaper => 20.0 * scale,
+            Backdrop::Live => 24.0 * scale,
         };
+        let reach = 26.0 * scale;
+        let drop = (reach * 0.18).round();
         Ok(GlassStyle {
             backdrop,
-            shadow_reach: 26.0 * scale,
-            shadow_alpha: 0.34,
+            shadow_reach: if strength > 0.0 { reach } else { 0.0 },
+            shadow_alpha: if strength > 0.0 { (0.34 * strength).min(0.6) } else { 0.0 },
+            shadow_drop: (way.0 * drop, way.1 * drop),
             blur_sigma,
             scale,
         })
@@ -61,7 +66,8 @@ pub struct Glass {
     rest_target: RefCell<Option<Visual>>,
     initialized: Cell<bool>,
     pressed: Cell<bool>,
-    lifted: Cell<f32>,
+    bare: Cell<bool>,
+    lifted: Cell<(f32, f32)>,
     visible: Cell<bool>,
     leaving_until: Cell<Option<Instant>>,
     anim: RefCell<ShapeAnim>,
@@ -86,7 +92,8 @@ impl Glass {
             shadow_reach: 24.0,
             tint_top: smooth_shapes::color::rgb(0x1c1e26).alpha(0.76),
             tint_bot: smooth_shapes::color::rgb(0x14161e).alpha(0.84),
-            rim: Color::WHITE.alpha(0.16),
+            rim: (Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.06)),
+            rim_width: 1.0,
             over_blur: false,
             blur_sigma: 22.0,
             solid: false,
@@ -108,7 +115,8 @@ impl Glass {
             rest_target: RefCell::new(None),
             initialized: Cell::new(false),
             pressed: Cell::new(false),
-            lifted: Cell::new(0.0),
+            bare: Cell::new(false),
+            lifted: Cell::new((0.0, 0.0)),
             visible: Cell::new(false),
             leaving_until: Cell::new(None),
             anim: RefCell::new(ShapeAnim {
@@ -128,7 +136,7 @@ impl Glass {
         Ok(())
     }
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> crate::Result<()> {
-        if let NodeContent::Glass { shadow_alpha, shadow_reach, tint_top, tint_bot, rim, blur_sigma, solid, .. } =
+        if let NodeContent::Glass { shadow_alpha, shadow_reach, tint_top, tint_bot, rim, rim_width, blur_sigma, solid, .. } =
             &mut self.body.0.borrow_mut().content
         {
             *solid = s.backdrop == Backdrop::Solid;
@@ -143,6 +151,7 @@ impl Glass {
                 *tint_bot = p.tint.1;
             }
             *rim = p.rim;
+            *rim_width = if p.edge.is_some() { 2.0 } else { 1.0 };
         }
         Ok(())
     }
@@ -257,6 +266,46 @@ impl Glass {
         self.root.set_opacity(0.0);
         Ok(())
     }
+    pub fn settle(&self) -> crate::Result<()> {
+        let now = Instant::now();
+        let (x, y, w, h, r) = {
+            let mut guard = self.anim.borrow_mut();
+            let a = &mut *guard;
+            for v in [&mut a.x, &mut a.y, &mut a.w, &mut a.h, &mut a.r] {
+                if v.settled(now) {
+                    let t = v.target();
+                    v.set(t);
+                }
+            }
+            (a.x.target(), a.y.target(), a.w.target(), a.h.target(), a.r.target())
+        };
+        if self.settled(now) {
+            self.sync_rest(x, y, w, h);
+            self.root.set_offset(x, y);
+            for v in [&self.root, &self.body, &self.content, &self.above] {
+                v.set_size(w, h);
+                v.put_val(Prop::Radius, r, now);
+            }
+        }
+        Ok(())
+    }
+    pub fn freshen(&self) -> crate::Result<()> {
+        Ok(())
+    }
+    /// Only what is in it can be seen, because it lies on glass that is there for several.
+    pub fn bare(&self, on: bool, time: Duration) -> crate::Result<()> {
+        if self.bare.replace(on) == on {
+            return Ok(());
+        }
+        fade(&self.body, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO)
+    }
+    /// It ends where windows begin, so it throws no shadow on them.
+    pub fn flat(&self) -> crate::Result<()> {
+        if let NodeContent::Glass { shadow_alpha, .. } = &mut self.body.0.borrow_mut().content {
+            *shadow_alpha = 0.0;
+        }
+        Ok(())
+    }
     pub fn press(&self, down: bool, on: Option<Spring>) -> crate::Result<()> {
         if self.pressed.replace(down) == down {
             return Ok(());
@@ -267,14 +316,19 @@ impl Glass {
         self.root.spring_to(Prop::ScaleY, target, on, now);
         Ok(())
     }
-    pub fn lift(&self, dy: f32, on: Option<Spring>) -> crate::Result<()> {
-        if self.lifted.replace(dy) == dy {
-            return Ok(());
-        }
+    pub fn lift(&self, by: (f32, f32), on: Option<Spring>) -> crate::Result<()> {
+        let was = self.lifted.replace(by);
         let now = Instant::now();
-        self.body.spring_to(Prop::OffsetY, dy, on, now);
-        self.content.spring_to(Prop::OffsetY, dy, on, now);
-        self.above.spring_to(Prop::OffsetY, dy, on, now);
+        if was.0 != by.0 {
+            for v in [&self.body, &self.content, &self.above] {
+                v.spring_to(Prop::OffsetX, by.0, on, now);
+            }
+        }
+        if was.1 != by.1 {
+            for v in [&self.body, &self.content, &self.above] {
+                v.spring_to(Prop::OffsetY, by.1, on, now);
+            }
+        }
         Ok(())
     }
     pub fn pop_in(&self, from: (f32, f32), time: Duration) -> crate::Result<()> {
@@ -292,11 +346,20 @@ impl Glass {
         if time.is_zero() || !self.visible() {
             return self.hide();
         }
+        self.fade_out(time)?;
+        zoom(&self.root, None, 0.96, time)
+    }
+    pub fn fade_in(&self, time: Duration) -> crate::Result<()> {
+        let from = (!self.leaving()).then_some(0.0);
+        self.visible.set(true);
+        self.leaving_until.set(None);
+        self.root.set_visible(true);
+        fade(&self.root, from, 1.0, time, Duration::ZERO)
+    }
+    pub fn fade_out(&self, time: Duration) -> crate::Result<()> {
         self.visible.set(false);
         self.leaving_until.set(Some(Instant::now() + time));
-        zoom(&self.root, None, 0.96, time)?;
-        fade(&self.root, None, 0.0, time, Duration::ZERO)?;
-        Ok(())
+        fade(&self.root, None, 0.0, time, Duration::ZERO)
     }
     pub fn leaving(&self) -> bool {
         self.leaving_until.get().is_some()
@@ -334,6 +397,27 @@ pub fn fade(v: &Visual, from: Option<f32>, to: f32, time: Duration, delay: Durat
     Ok(())
 }
 
+pub fn fade_late(v: &Visual, to: f32, time: Duration, delay: Duration) -> crate::Result<()> {
+    let now = Instant::now();
+    let start = v.get_val(Prop::Opacity, now);
+    if start == to || (time.is_zero() && delay.is_zero()) {
+        v.put_val(Prop::Opacity, to, now);
+        return Ok(());
+    }
+    let lerp = |p: f32| start + (to - start) * p;
+    v.animate_kf(KeyframeAnim {
+        prop: Prop::Opacity,
+        start: now,
+        delay,
+        duration: time,
+        keys: vec![(0.0, start), (0.35, lerp(0.08)), (0.65, lerp(0.35)), (0.88, lerp(0.84)), (1.0, to)],
+        ease_out: false,
+        repeat: false,
+        auto_reverse: false,
+    });
+    Ok(())
+}
+
 pub fn zoom(v: &Visual, from: Option<f32>, to: f32, time: Duration) -> crate::Result<()> {
     let now = Instant::now();
     let sx = from.unwrap_or_else(|| v.get_val(Prop::ScaleX, now));
@@ -354,8 +438,12 @@ pub fn put(v: &Visual, prop: Prop, val: f32) -> crate::Result<()> {
 }
 
 pub fn go(v: &Visual, prop: Prop, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> crate::Result<()> {
+    go_at(v, prop, from, to, on, after, None)
+}
+
+pub fn go_at(v: &Visual, prop: Prop, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration, speed: Option<f32>) -> crate::Result<()> {
     let now = Instant::now();
-    v.spring_after(prop, from, to, on, after, now);
+    v.spring_after_at(prop, from, to, on, after, speed, now);
     Ok(())
 }
 
