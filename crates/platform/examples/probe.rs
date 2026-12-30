@@ -39,6 +39,10 @@ fn main() {
         println!("battery: {:?}", smooth_platform::power::battery());
         println!("mode: {:?}", smooth_platform::power::mode());
     }
+    if what == "all" || what == "keyboard" {
+        let ids = smooth_platform::keyboard::ids();
+        println!("keyboard ids: {:?} (auto shows={})", ids, smooth_core::config::Config::default().status.names_keyboard(&ids));
+    }
     if what == "all" || what == "agents" {
         let root = smooth_platform::agents::root();
         println!("t3 root: {:?}", root);

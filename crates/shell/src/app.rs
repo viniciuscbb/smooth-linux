@@ -1049,8 +1049,9 @@ impl App {
                 for s in &mut self.screens {
                     s.check_strip(&self.st);
                 }
-                if self.to.keyboard.is_some() {
-                    // Over a program that runs as administrator no keys are heard.
+                if self.to.keyboard.is_some() || self.st.cfg.status.keyboard == Shows::Auto {
+                    // Over a program that runs as administrator no keys are heard, and on Linux
+                    // adding/removing a second keyboard layout in system settings takes effect live.
                     self.look_at_keyboard();
                 }
                 self.after(Tick::Look, self.pause());
